@@ -1,0 +1,88 @@
+"""Subscription rejection evidence, not provider error wording or a subsequent quota reading."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from infra.operator import factory_limits as limits, haiku, worker_evidence
+from infra.tests.test_planner_runner import claude_stream
+
+NOW = 1798848000
+
+
+class LimitTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(limits.time, 'time', return_value=NOW))
+        self.event = dict(status='rejected', rateLimitType='five_hour', resetsAt=NOW + 18000,
+                          isUsingOverage=False, overageStatus='rejected')
+
+    def test_bad_windows_and_resets_never_explain_a_failure(self):
+        for change in (dict(rateLimitType='unknown'), dict(rateLimitType=[]), dict(resetsAt=NOW),
+                       dict(resetsAt=NOW - 1), dict(resetsAt=NOW + 18001), dict(resetsAt=None),
+                       dict(resetsAt=str(NOW + 1)), dict(resetsAt=NOW + 0.1), dict(resetsAt=True),
+                       dict(status='allowed'), dict(status='allowed_warning')):
+            with self.subTest(change=change):
+                event = dict(self.event, **change)
+                data = claude_stream('Rate limit reached', limits=event, is_error=True)
+                self.assertIsNone(limits.claude_call(data, 1))
+        del self.event['resetsAt']
+        self.assertIsNone(limits.refusal('claude', [self.event]))
+
+    def test_success_wrong_account_wrong_model_and_cursor_percentage_are_not_refusals(self):
+        for change in ({}, dict(source='api', is_error=True), dict(model='other', is_error=True)):
+            self.assertIsNone(limits.claude_call(claude_stream('quota', limits=self.event, **change), 0))
+        self.assertIsNone(limits.refusal('cursor', [dict(self.event, usedPercent=100)]))
+        self.assertIsNone(limits.claude_call(claude_stream('rate limit', is_error=True, used=1), 1))
+
+    def test_latest_rejected_window_and_paid_stop(self):
+        week = dict(self.event, rateLimitType='seven_day', resetsAt=NOW + 604800, message='not evidence')
+        limit = limits.refusal('claude', [week, self.event])
+        self.assertEqual(limit['window'], 'seven_day')
+        self.assertNotIn('message', limit['record'])
+        self.assertFalse(limits.due({'limit': limit}, {}))
+        with self.assertRaisesRegex(limits.Stop, 'overage'):
+            limits.refusal('claude', [dict(week, isUsingOverage=True), self.event])
+
+    def test_real_capture_observes_failed_stream_only_after_credential_check(self):
+        data = claude_stream('error', assistant='<synthetic>', limits=self.event, is_error=True)
+        seen = []
+        token = haiku.observe_call.set(lambda data, status: seen.append(limits.claude_call(data, status)))
+        self.addCleanup(haiku.observe_call.reset, token)
+        for login in (b'not-in-stream', b'error'):
+            with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(1)'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                child.stdin.write(data)
+                child.stdin.close()
+                if login == b'error':
+                    with self.assertRaisesRegex(ValueError, 'discarded'):
+                        haiku.capture(child, login, 5, (4096, 4096))
+                else:
+                    haiku.capture(child, login, 5, (4096, 4096))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0]['record'], self.event)
+
+    def test_worker_session_tail_is_diagnostic_and_does_not_save_messages(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = home / '.claude/projects/worker'
+        directory.mkdir(parents=True)
+        row = dict(type='assistant', isApiErrorMessage=True, error='rate_limit', timestamp='2027-01-02T00:00:00Z',
+                   sessionId='a' * 36, message=dict(model='<synthetic>', content='NOT_FOR_LOGS'))
+        (directory / 'test.jsonl').write_text(json.dumps(row))
+
+        def command(*args, **kwargs):
+            if args[-1].endswith('last-cli'):
+                return subprocess.CompletedProcess(args, 0, b'start 12\nNOT_FOR_LOGS\n')
+            result = subprocess.run([sys.executable, '-I', '-c', args[-1]], env=dict(HOME=str(home)),
+                                    check=True, capture_output=True, timeout=5)
+            self.assertNotIn(b'NOT_FOR_LOGS', result.stdout)
+            return result
+
+        worker_evidence.worker_log(command, 'city', home, True)
+        log = (home / 'worker.log').read_text()
+        self.assertNotIn('NOT_FOR_LOGS', log)
+        self.assertIn('rate_limit', log)
+        self.assertNotIn('NOT_FOR_LOGS', ''.join(worker_evidence.report_lines(
+            b'B1 green attempt 1: quality (NOT_FOR_LOGS)\nAccepted 1 of 2 stages; NOT_FOR_LOGS')))

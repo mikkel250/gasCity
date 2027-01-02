@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -33,6 +34,12 @@ def fake_command():
     from infra.reviewer import review_steps
 
     home = Path.home()
+    if 'CLOCK' in os.environ:
+        time.time = lambda: int(os.environ['CLOCK'])
+    if mode_clock := os.environ.get('POLL_SECONDS'):
+        clock = iter(range(0, 100000, int(mode_clock)))
+        batch.monotonic = lambda: next(clock)
+
     mode = os.environ['SCENARIO']
     is_haiku = 'TEST_HAIKU' in os.environ
     batch.haiku.IMAGE = None if mode == 'unpinned' else 'sha256:' + 'd' * 64
@@ -42,12 +49,32 @@ def fake_command():
     running = home / 'running'
     city = home / 'city'
     git = subprocess.run
+    if 'FAKE_MERGE' in os.environ:
+        merged_sha, head_sha, tree_sha = os.environ['FAKE_MERGE'].split()
+    else:
+        merged_sha, head_sha, tree_sha = 'e' * 40, '9' * 40, 'a' * 40
+    replace = os.replace
+
+    def journal(src, dest, *args, **kwargs):
+        replace(src, dest, *args, **kwargs)
+        path = Path(dest)
+        if path.name == 'queue.json':
+            event('queued')
+        if path.name == 'run.json':
+            state = json.loads(path.read_bytes())
+            if not state['tries']:
+                event('registered')
+            elif 'limit' in state['tries'][-1]:
+                event('pause-' + state['tries'][-1]['outcome'])
+            elif mode == 'kill-completed' and state.get('summary', {}).get('outcome') == 'merged':
+                event('completed')
+
     seed = batch.fix_planner._seed
 
     def event(step, detail=''):
         with (home / 'calls').open('a') as log:
             print(step, detail, file=log)
-        if mode == 'kill-' + step:
+        if mode == 'kill-' + step or os.environ.get('KILL_AT') == step:
             os.kill(os.getpid(), signal.SIGKILL)
 
     def make_seed(*args):
@@ -65,6 +92,12 @@ def fake_command():
         assert spec.read_bytes() == (ROOT / 'benchmark/dev/D1/spec.md').read_bytes()
         check_options(image, login_volume, model)
         event('review')
+        if mode == 'review-limit':
+            from infra.tests.test_planner_runner import claude_stream
+            try:
+                batch.haiku.observe_call.get()(claude_stream('error', limits=rejection(), is_error=True), 1)
+            except Exception:  # The reviewer translates unexpected exceptions into internal_error.
+                return dict(outcome='no_result', reason='internal_error')
         if mode in ('SIGHUP', 'SIGTERM'):
             with patch.object(subprocess, 'Popen') as popen:
                 child = popen.return_value.__enter__.return_value
@@ -138,13 +171,13 @@ def fake_command():
             pr.write_text(json.dumps(argv))
             event('create')
         event('publish')  # Lose the receipt after the PR has been opened.
-        return dict(reason='pass', state='open_pr', candidate='9' * 40, url=URL, number=7, base=arg('base'),
-                    tree='a' * 40, branch='stockroom-' + '9' * 40, upstream=arg('target'),
+        return dict(reason='pass', state='open_pr', candidate=head_sha, url=URL, number=7, base=arg('base'),
+                    tree=tree_sha, branch='stockroom-' + head_sha, upstream=arg('target'),
                     fork='mikkel250-alt/gascity-stockroom-pilot')
 
     def merge(target, receipt, *, recover, before_request):
         assert target.base == receipt['base'] == (home / 'base').read_text()
-        assert target.upstream == receipt['upstream'] and receipt['candidate'] == '9' * 40
+        assert target.upstream == receipt['upstream'] and receipt['candidate'] == head_sha
         assert receipt['url'] == URL and receipt['reason'] == 'pass'
         event('read-pr')
         if recover:
@@ -170,10 +203,10 @@ def fake_command():
                 raise KeyError('sha')
             if mode == 'wrong-parents':
                 raise stockroom.MergedUnverified('e' * 40)
-        return 'e' * 40
+        return merged_sha
 
     def sync_fork(target, commit):
-        assert (home / 'merged').exists() and commit == 'e' * 40
+        assert (home / 'merged').exists() and commit == merged_sha
         event('sync-fork')
         if mode == 'fork-failure':
             raise stockroom.Refused('transport_error')
@@ -186,6 +219,12 @@ def fake_command():
         base = argv[argv.index('--base-commit') + 1]
         spec = Path(argv[argv.index('--spec') + 1])
         event('plan')
+        if mode in ('plan-limit', 'plan-paid'):
+            from infra.tests.test_planner_runner import claude_stream
+            data = claude_stream('NOT_FOR_LOGS', limits=rejection(), paid=mode == 'plan-paid', is_error=True)
+            batch.haiku.observe_call.get()(data, 1)
+            (out / 'planner-run.json').write_text(json.dumps(dict(profile, outcome='refused', reason='provider_error')))
+            return 2
         plan = dict(status='ready', base_commit=base, spec_sha256=digest(spec), beads=[dict(id='B1', needs=[])])
         if mode == 'blocked':
             plan.update(status='blocked', questions=[{'question': 'Which records?'}])
@@ -195,6 +234,11 @@ def fake_command():
             record.update(outcome='refused', reason='cli_failed')
         (out / 'planner-run.json').write_text(json.dumps(record))
         return {'blocked': 3, 'provider': 2}.get(mode, 0)
+
+    def rejection():
+        return dict(status='rejected', rateLimitType='five_hour', resetsAt=int(time.time()) + 600,
+                    isUsingOverage=False, overageStatus='allowed' if mode == 'plan-paid' else 'rejected',
+                    detail='NOT_FOR_LOGS')
 
     def quota(command, name, stdout, stderr, timeout):
         from infra.tests.test_planner_runner import claude_stream
@@ -207,7 +251,12 @@ def fake_command():
         high = mode == 'weekly' or (mode == 'weekly-launch' and running.exists())
         limits = {'using-overage': dict(isUsingOverage=True), 'rejected': dict(status='rejected'),
                   'missing-week': dict(unifiedWindows={})}.get(mode)
-        data = claude_stream('OK', paid=paid, used=0.85 if high else 0.849, is_error=mode == 'error', limits=limits)
+        if high:
+            limits = dict(unifiedWindows=dict(seven_day=dict(utilization=0.85, resetsAt=int(time.time()) + 600)))
+        if mode in ('limit', 'limit-launch', 'success-rejected') and (mode != 'limit-launch' or running.exists()):
+            limits = rejection()
+        failed = (limits or {}).get('status') == 'rejected' and mode != 'success-rejected'
+        data = claude_stream('OK', paid=paid, is_error=mode == 'error' or failed, limits=limits)
         if mode == 'missing-event':
             data = b'\n'.join(line for line in data.splitlines() if b'rate_limit_event' not in line)
         stdout.write_bytes(data)
@@ -216,12 +265,29 @@ def fake_command():
     def tool(argv, **kwargs):
         args = list(map(str, argv))
         if args[0] == 'git':
+            if 'fetch' in args:
+                assert args[-2] == 'https://github.com/mikkel250/gascity-stockroom-pilot.git'
+                assert args[-1] == merged_sha
+                event('fetch', args[-1])
+                args[-2] = str(home / 'upstream.git')
+                kwargs['env']['GIT_ALLOW_PROTOCOL'] = 'file'
+                return git(args, **kwargs)
             return git(argv, **kwargs)
 
         def reply(value='', code=0):
             text = value if isinstance(value, str) else json.dumps(value)
             return subprocess.CompletedProcess(args, code, text.encode(), b'')
 
+        if args[0] == 'osascript':
+            event('notify')
+            return reply()
+        if args[0] == 'open':
+            assert args == ['open', '-g', '-a', 'Docker']
+            event('open')
+            return reply()
+        if args[:2] == ['docker', 'info']:
+            event('info')
+            return reply(code=int(mode == 'docker-down'))
         if args[0] == 'infra/operator/claude-factory-up':
             assert is_haiku and args[2] == image_id and not running.exists()
             event('haiku-up')
@@ -239,7 +305,8 @@ def fake_command():
             event('usage')
             paid = (mode == 'paid' or (mode == 'paid-launch' and running.exists())
                     or (mode == 'paid-review' and (home / 'snapshot').exists() and not running.exists()))
-            return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS'))
+            return reply(dict(payAsYouGo=dict(mode='enabled' if paid else 'disabled'), login='NOT_FOR_LOGS',
+                              usedPercent=100, resetsAt='2027-01-08T00:00:00Z'))
         if args[0] == 'bash':
             assert args[1].endswith('/volume-snapshot.sh') and not running.exists()
             snapshot = Path(args[args.index('--backup-dir') + 1])
@@ -320,7 +387,11 @@ def fake_command():
                 (home / 'snapshot').write_text(json.dumps(snapshot))
                 return reply('Workflow bead: w1\nLaunch snapshot:\n' + json.dumps(snapshot) + '\n')
             if action == 'wait':
+                assert args[-1].endswith('s') and 0 < int(args[-1][:-1]) <= 60
                 event('wait')
+                if 'batch-limit' in mode or mode in ('batch-hold', 'poll-twice', 'stale-hold', 'mixed-hold'):
+                    if mode != 'poll-twice' or (home / 'calls').read_text().count('wait ') < 2:
+                        return reply(code=2)
                 if mode == 'interrupt-wait':
                     raise KeyboardInterrupt
                 if mode == 'lost-wait':
@@ -333,6 +404,9 @@ def fake_command():
                     return reply('Run run-1234: fail (workflow w1)', 1)
                 return reply('Run run-1234: pass (workflow w1)')
             if action == 'report':
+                event('report')
+                if 'batch-limit' in mode:
+                    return reply('B1 green attempt 1: no verdict, 1 launch\nNOT_FOR_LOGS\n')
                 if mode == 'fail-report':
                     raise subprocess.TimeoutExpired(args, 120)
                 if mode == 'fail-killed-report':
@@ -348,7 +422,19 @@ def fake_command():
                               ('base', 'profile', 'config_sha256', 'plan_sha256')}))
         if args[-1].endswith('validate-profile.py'):
             return reply(profile)
+        if args[-1].endswith('/last-cli'):
+            event('worker-log')
+            return reply('start 123\nreturned 1\nNOT_FOR_LOGS\n')
         if 'status' in args:
+            if (home / 'snapshot').exists() and (home / 'calls').read_text().splitlines()[-1] == 'wait ' and (
+                    'batch-limit' in mode or mode in ('batch-hold', 'stale-hold', 'mixed-hold')):
+                marker = dict(guard='hold', id='abc-123', phase='worker', cli='claude', provider='claude',
+                              reaped_all=True, at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time())), **{'class': 'cli_exit_failure'})
+                if mode != 'batch-hold':
+                    marker['rate_limit_event'] = dict(type='rate_limit_event', rate_limit_info=rejection())
+                if mode == 'stale-hold':
+                    marker['at'] = '2027-01-01T22:00:00Z'
+                return reply(dict(marker, detail='NOT_FOR_LOGS', markers=[marker] * (2 if mode == 'mixed-hold' else 1)))
             assert args[-2].endswith('/' + profile['provider'] + '-guard')
             if mode == 'timeout-guard' and (home / 'snapshot').exists():
                 return reply(code=1)
@@ -384,7 +470,8 @@ def fake_command():
             return 1, dict(result, reason='green_failed')
         return 0, dict(result, reason='pass')
 
-    with (patch.object(subprocess, 'run', tool), patch.object(batch.fix_planner, '_seed', make_seed),
+    with (patch.object(os, 'replace', journal), patch.object(time, 'sleep'),
+          patch.object(subprocess, 'run', tool), patch.object(batch.fix_planner, '_seed', make_seed),
           patch.object(batch.runner, 'run_container', quota), patch.object(batch.runner, 'main', planner),
           patch.object(batch.export_candidate, 'export', export),
           patch.object(batch.lineage, 'run', lineage), patch.object(review_steps, 'review', review),
@@ -477,7 +564,8 @@ class FactoryRunTests(unittest.TestCase):
                 self.command(merge=True, resume=start != 'new')
                 self.assertTrue(self.data['publish'] and self.data['merge'])
                 self.assertEqual([t['step'] for t in self.tries[-3:]], ['publish', 'merge', 'sync-fork'])
-                self.assertEqual(self.calls[-4:], ['publish ', 'read-pr ', 'merge ', 'sync-fork '])
+                self.assertEqual(self.calls[-4:], ['usage ' if start == 'open_pr' else 'publish ',
+                                                    'read-pr ', 'merge ', 'sync-fork '])
                 summary = self.data['summary']
                 self.assertEqual((summary['outcome'], summary['url'], summary['merge_commit'], summary['candidate']),
                                  ('merged', URL, 'e' * 40, '9' * 40))
@@ -570,14 +658,14 @@ class FactoryRunTests(unittest.TestCase):
         published = self.tries[-1]
         start = len(self.calls)
         for _ in range(2):
-            self.command('checks-pending', resume=True, merge=True, status=1)
+            self.command('checks-pending', resume=True, merge=True, status=75)
             summary = self.data['summary']
             self.assertEqual((summary['outcome'], summary['reason'], summary['url']), ('paused', 'checks_pending', URL))
-        self.assertEqual(self.calls[start:], ['read-pr ', 'read-pr '])
+        self.assertEqual(self.calls[start:], ['usage ', 'read-pr '] * 2)
         self.command(resume=True)
         self.assertEqual(self.data['summary']['outcome'], 'merged')
         self.assertEqual([t for t in self.tries if t['step'] == 'publish'], [published])
-        self.assertEqual(self.calls[start + 2:], ['read-pr ', 'merge ', 'sync-fork '])
+        self.assertEqual(self.calls[start + 4:], ['usage ', 'read-pr ', 'merge ', 'sync-fork '])
 
     def test_merge_unverified_records_commit_and_stops_before_sync(self):
         self.prepare()
@@ -618,6 +706,75 @@ class FactoryRunTests(unittest.TestCase):
         self.prepare()
         self.env['TEST_HAIKU'] = '1'
         self.new.extend(['--profile', 'haiku-pilot-v1'])
+        self.env['CLOCK'] = '1798848000'  # 2027-01-02T00:00:00Z
+
+    def advance(self, seconds=601):
+        self.env['CLOCK'] = str(int(self.env['CLOCK']) + seconds)
+
+    def reserve(self, settings='{"claude":85}'):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / 'stop-percent.json').write_text(settings)
+
+    def test_limit_no_early_wake_and_no_try_spent(self):
+        for mode in ('limit', 'plan-limit', 'limit-launch', 'review-limit'):
+            with self.subTest(mode=mode):
+                self.haiku()
+                self.command(mode, status=75)
+                last = self.tries[-1]
+                self.assertEqual(last['outcome'], 'paused')
+                self.assertEqual(last['limit']['provider'], 'claude')
+                self.assertEqual(last['limit']['window'], 'five_hour')
+                self.assertEqual(last['limit']['record']['resetsAt'], int(self.env['CLOCK']) + 600)
+                self.assertEqual(last['until'], '2027-01-02T00:10:00Z')
+                self.assertNotIn('NOT_FOR_LOGS', json.dumps(last))
+                calls = self.calls
+                self.command(resume=True, status=75)
+                self.assertEqual(calls, self.calls)
+                self.advance()
+                self.command(resume=True)
+                self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
+
+    def test_repeated_limit_needs_person_only_without_progress(self):
+        self.haiku()
+        self.command('limit', status=75)
+        self.advance()
+        self.command('limit-launch', status=75, resume=True)
+        self.advance()
+        self.command('limit-launch', status=1, resume=True)
+        self.assertEqual(self.data['summary']['outcome'], 'needs_person')
+        self.advance()
+        self.command(resume=True, status=1)
+        self.assertNotIn('review ', self.calls)
+
+    def test_overage_on_failed_call_is_final(self):
+        self.haiku()
+        self.assertIn('overage', self.command('plan-paid', status=1))
+        self.assertEqual(self.tries[-1]['outcome'], 'fail')
+
+    def test_no_builtin_reserve_and_cursor_setting(self):
+        self.haiku()
+        self.command('weekly')
+        self.prepare()
+        self.env['CLOCK'] = '1798848000'
+        self.reserve('{"cursor":90,"codex-1":85,"codex-2":85}')
+        self.command(status=75)
+        self.assertEqual(self.tries[-1]['limit']['window'], 'allowance')
+        self.assertEqual(self.tries[-1]['until'], '2027-01-08T00:00:00Z')
+        self.assertNotIn('plan ', self.calls)
+        self.reserve('{}')
+        self.command(resume=True)
+
+    def test_bad_settings_rejected_before_work(self):
+        for value in ('missing', '[]', '{"claude":-1}', '{"claude":true}', '{"claude":101}',
+                      '{"claude":5,"claude":10}', '{"codex":85}'):
+            self.prepare()
+            self.reserve(value)
+            done = subprocess.run([sys.executable, '-IBc', FAKE_COMMAND, *self.new], cwd=ROOT, capture_output=True,
+                                  text=True, env=dict(self.env, SCENARIO=''), timeout=10)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn('stop-percent.json', done.stderr)
+            self.assertFalse((self.home / 'calls').exists())
+
 
     def test_haiku_survives_resume_and_runs_both_batches_without_cursor(self):
         self.haiku()
@@ -646,7 +803,8 @@ class FactoryRunTests(unittest.TestCase):
                              ('weekly-launch', '85%'), ('error', 'provider_error')]:
             with self.subTest(mode=mode):
                 self.haiku()
-                self.assertIn(reason, self.command(mode, status=1))
+                self.reserve()
+                self.assertIn(reason, self.command(mode, status=75 if 'weekly' in mode else 1))
                 self.assertEqual(self.tries[-1]['step'], 'launch' if 'launch' in mode else 'plan')
                 self.assertNotIn('check-publish ', self.calls)
                 self.assertFalse(any(call.startswith('launch ') for call in self.calls))
@@ -669,8 +827,10 @@ class FactoryRunTests(unittest.TestCase):
         for mode in ('weekly', 'weekly-launch'):
             with self.subTest(mode):
                 self.haiku()
+                self.reserve()
                 for resume in (False, True):
-                    self.assertIn('85%', self.command(mode, status=1, resume=resume))
+                    self.assertIn('85%', self.command(mode, status=75, resume=resume))
+                    self.advance()
                     self.assertEqual(self.tries[-1]['outcome'], 'paused')
                     self.assertFalse((self.home / 'city').exists())
                 if mode == 'weekly':
@@ -775,11 +935,51 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertEqual(self.calls.count('wait '), 2)
                 self.assertEqual(sum(x.startswith('launch ') for x in self.calls), 1)
 
+    def test_batch_limit_journals_before_redo(self):
+        self.haiku()
+        self.command('batch-limit', status=75)
+        self.assertEqual(self.tries[-2]['outcome'], 'invalidated')
+        self.assertEqual(self.tries[-1]['outcome'], 'paused')
+        self.assertEqual(self.tries[-1]['limit']['incident'], 'abc-123')
+        self.assertEqual(self.calls.count('wait '), 1)
+        self.assertFalse((self.home / 'city').exists())
+        for name in ('report.txt', 'guard.json', 'worker.log'):
+            data = (self.directory / 'wait.1' / name).read_text()
+            self.assertNotIn('NOT_FOR_LOGS', data)
+            self.assertTrue(data.strip())
+        self.assertIn('returned 1', (self.directory / 'wait.1/worker.log').read_text())
+        self.advance()
+        self.command(resume=True)
+        self.assertEqual(self.calls.count('plan '), 1)
+        self.assertEqual(len(set(x for x in self.calls if x.startswith('launch '))), 2)
+        self.assertEqual(self.calls.count('collect '), 1)
+
+    def test_second_limit_in_same_batch_stops_even_after_new_launch(self):
+        self.haiku()
+        self.command('batch-limit', status=75)
+        self.advance()
+        self.command('batch-limit', resume=True, status=1)
+        self.assertEqual(self.data['summary']['outcome'], 'needs_person')
+        self.assertEqual([t['outcome'] for t in self.tries if t['step'] == 'launch'], ['invalidated'] * 2)
+        self.assertFalse((self.home / 'city').exists())
+
+    def test_batch_uses_short_polls_and_only_matching_holds(self):
+        self.prepare()
+        self.command('poll-twice')
+        self.assertEqual(self.calls.count('wait '), 2)
+        for mode in ('batch-hold', 'mixed-hold', 'stale-hold'):
+            self.haiku()
+            self.assertIn('guard_held', self.command(mode, status=1))
+            self.assertEqual(self.tries[-1]['outcome'], 'fail')
+            self.assertNotIn('limit', self.tries[-1])
+            self.assertIn('worker-log ', self.calls)
+
     def test_wait_failure_is_final_before_report_and_guard(self):
         for mode, reason in [('fail-report', 'batch_failed'), ('fail-killed-report', 'batch_failed'),
                              ('timeout-guard', 'batch_timeout')]:
             with self.subTest(mode):
                 self.prepare()
+                self.env['POLL_SECONDS'] = '5700'
                 self.command(mode, status=-signal.SIGKILL if mode == 'fail-killed-report' else 1)
                 self.assertIn(reason, self.command(resume=True, status=1))
                 self.assertFalse((self.home / 'running').exists())

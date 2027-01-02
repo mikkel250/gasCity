@@ -395,7 +395,7 @@ factory=infra/operator/factory-run
 "$factory" new --candidate "$dir" --repo "$repo" --base "$base"
 ```
 
-For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `DOCKER_HOST` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps a short Haiku call checks that paid overage is disabled and weekly use is below 85%. At 85% or more the run pauses without spending a try. Resume when usage falls below 85%. Paid overage ends the run. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
+For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `DOCKER_HOST` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps and on wake a short Haiku call checks that paid overage is disabled. Paid overage ends the run. `factory-run` has no built-in reserve. See [pauses and limits](docs/RUN_THE_FACTORY.md#pauses-and-limits) for optional stop percentages, `tick` and the queue. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
 
 Choose where to stop after a clean review or one verified fix. Stockroom runs no held-out oracle. Complete the [publisher setup](infra/publisher/README.md#stockroom-publisher) before publishing.
 

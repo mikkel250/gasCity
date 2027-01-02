@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Example only. Use a dedicated checkout at reviewed, merged main. See docs/RUN_THE_FACTORY.md. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.gascity.factory-run</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/ABSOLUTE/HOME/.local/state/gascity/host-notes/w2/venv/bin/python3</string>
+        <string>-B</string>
+        <string>/ABSOLUTE/HOME/coding/gasCity-run/infra/operator/factory-run</string>
+        <string>tick</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/ABSOLUTE/HOME/coding/gasCity-run</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/ABSOLUTE/HOME/.local/state/gascity/host-notes/w2/venv/bin:/ABSOLUTE/HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONPATH</key>
+        <string>/ABSOLUTE/HOME/.local/state/gascity/host-notes/slice3/deps</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>300</integer>
+    <key>StandardOutPath</key>
+    <string>/ABSOLUTE/HOME/Library/Logs/gascity-factory-run.log</string>
+    <key>StandardErrorPath</key>
+    <string>/ABSOLUTE/HOME/Library/Logs/gascity-factory-run.log</string>
+</dict>
+</plist>

@@ -1,0 +1,193 @@
+"""A real host lock and SIGKILL across ticks. Git fetches only from a throwaway local remote."""
+import fcntl
+import json
+import plistlib
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import unittest
+
+from infra.tests import test_factory_run as host
+
+
+class TickTests(unittest.TestCase):
+    prepare = host.FactoryRunTests.prepare
+    git = host.FactoryRunTests.git
+    advance = host.FactoryRunTests.advance
+
+    def setUp(self):
+        self.prepare()
+        self.env['CLOCK'] = '1798848000'
+        self.first = ['queue', 'add', *self.new[1:], '--merge']
+        self.second = ['queue', 'add', *self.new[1:-2]]
+
+    def invoke(self, *args, mode='', status=0):
+        result = subprocess.run([sys.executable, '-IBc', host.FAKE_COMMAND, *args], cwd=host.ROOT,
+                                env=dict(self.env, SCENARIO=mode), capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        self.assertNotIn('NOT_FOR_LOGS', result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def events(self):
+        path = self.home / 'calls'
+        return path.read_text().splitlines() if path.exists() else []
+
+    def queue(self):
+        return json.loads((self.root / 'queue.json').read_bytes())
+
+    def run_state(self, index=0):
+        return json.loads((self.root / self.queue()[index]['id'] / 'run.json').read_bytes())
+
+    def test_launch_agent_at_login_every_five_minutes_with_explicit_paths(self):
+        data = (host.ROOT / 'infra/operator/factory-run.plist.example').read_bytes()
+        job = plistlib.loads(data.replace(b'/ABSOLUTE/HOME', b'/Users/operator'))
+        self.assertTrue(job['RunAtLoad'])
+        self.assertEqual(job['StartInterval'], 300)
+        executable, _, script, action = job['ProgramArguments']
+        self.assertEqual(action, 'tick')
+        self.assertEqual(script, job['WorkingDirectory'] + '/infra/operator/factory-run')
+        paths = job['EnvironmentVariables']['PATH'].split(':')
+        self.assertIn(str(Path(executable).parent), paths)
+        self.assertIn('/Users/operator/.local/bin', paths)
+        self.assertIn('/usr/local/bin', paths)
+        self.assertTrue(all(Path(path).is_absolute() for path in paths))
+
+    def test_idle_overlap_and_manual_run_share_lock(self):
+        self.invoke('tick')
+        self.assertEqual(self.events(), [])
+        self.invoke(*self.first)
+        with (self.root / 'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.invoke('tick')
+            self.assertIn('active', self.invoke(*self.new, status=1))
+        self.assertEqual(self.events(), ['queued '])
+
+    def test_docker_down_no_try_then_wake(self):
+        self.invoke(*self.first)
+        for _ in range(5):
+            self.invoke('tick', mode='docker-down', status=75)
+        self.assertEqual(self.events().count('open '), 5)
+        self.assertLessEqual(self.events().count('info '), 50)
+        self.assertEqual(self.events().count('notify '), 1)
+        self.assertNotIn('registered ', self.events())
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_no_spec_or_option_drift_and_queue_stops_for_person(self):
+        path = self.home / 'spec-copy.md'
+        path.write_bytes(Path(self.new[4]).read_bytes())
+        self.first[5] = str(path)
+        self.invoke(*self.first)
+        self.invoke(*self.second)
+        path.write_text('changed')
+        shown = self.invoke('queue', 'show')
+        self.assertLess(shown.index(self.queue()[0]['id']), shown.index(self.queue()[1]['id']))
+        self.invoke('tick', mode='blocked', status=1)
+        self.assertEqual(self.run_state()['profile'], 'auto-pilot-v1')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'fail')
+        self.assertEqual(self.run_state()['spec_sha256'], host.digest(Path(self.new[4])))
+        for _ in range(2):
+            self.invoke('tick')
+        self.assertEqual(self.events().count('notify '), 1)
+        self.assertEqual(self.events().count('registered '), 1)
+        self.assertEqual(self.events().count('info '), 1)
+
+    def test_no_later_base_or_automatic_haiku_and_no_tampered_copy(self):
+        self.assertIn('--base', self.invoke(*self.second, status=1))
+        self.invoke(*self.first)
+        self.assertIn('--base', self.invoke(*self.first[:-1], status=1))
+        item, = self.queue()
+        self.assertEqual(item['options']['profile'], 'auto-pilot-v1')
+        item['spec'] += 'changed'
+        (self.root / 'queue.json').write_text(json.dumps([item]))
+        self.assertIn('hash mismatch', self.invoke('tick', status=1))
+        self.assertNotIn('seed ', self.events())
+
+    def test_kills_adding_registering_publishing_merging_and_advancing(self):
+        self.fake_remote()
+        self.invoke(*self.first, mode='kill-queued', status=-signal.SIGKILL)
+        self.invoke(*self.first)  # Lost acknowledgement of the append.
+        self.invoke(*self.second)
+        self.assertEqual(len(self.queue()), 2)
+        first_id = self.queue()[0]['id']
+        for step in ('registered', 'publish', 'merge', 'completed'):
+            self.invoke('tick', mode='kill-' + step, status=-signal.SIGKILL)
+            self.assertEqual(first_id, self.queue()[0]['id'])
+        self.assertEqual(self.events().count('create '), 1)
+        self.assertEqual(self.events().count('merge '), 1)
+        self.assertEqual(self.run_state()['summary']['merge_commit'], self.commit)
+        (self.home / 'base').write_text(self.commit)
+        self.invoke('tick', mode='kill-fetch', status=-signal.SIGKILL)
+        self.invoke('tick')
+        self.assertEqual(self.run_state(1)['base'], self.commit)
+        self.assertEqual(self.run_state(1)['summary']['outcome'], 'ready to publish')
+        self.assertEqual(self.events().count('fetch ' + self.commit), 2)
+        self.assertEqual(self.git('rev-parse', '--verify', self.commit + '^{commit}'), self.commit)
+        self.assertEqual(self.events().count('registered '), 2)
+        self.assertEqual(self.events().count('seed '), 2)
+
+    def fake_remote(self):
+        self.env.update(GIT_AUTHOR_NAME='Tester', GIT_AUTHOR_EMAIL='t@example.invalid',
+                        GIT_COMMITTER_NAME='Tester', GIT_COMMITTER_EMAIL='t@example.invalid')
+        self.git('clone', '--quiet', '--bare', '.', 'upstream.git')
+        tree = self.git('rev-parse', 'HEAD^{tree}')
+        head = self.git('--git-dir=upstream.git', 'commit-tree', tree, '-p', self.new[-1], '-m', 'candidate')
+        self.commit = self.git('--git-dir=upstream.git', 'commit-tree', tree, '-p', self.new[-1], '-p', head, '-m', 'merge')
+        self.git('--git-dir=upstream.git', 'update-ref', 'refs/heads/main', self.commit)
+        self.env['FAKE_MERGE'] = ' '.join((self.commit, head, tree))
+
+    def test_wrong_local_parents_stop_before_second_seed(self):
+        self.fake_remote()
+        self.invoke(*self.first)
+        self.invoke(*self.second)
+        self.invoke('tick')
+        path = self.root / self.queue()[0]['id'] / 'run.json'
+        data = self.run_state()
+        data['base'] = 'a' * 40
+        path.write_text(json.dumps(data))
+        self.invoke('tick', status=1)
+        self.assertEqual(self.events().count('seed '), 1)
+
+    def test_manual_pause_due_after_reboot_and_overage_on_wake(self):
+        self.env['TEST_HAIKU'] = '1'
+        self.invoke(*self.new, '--profile', 'haiku-pilot-v1', mode='limit', status=75)
+        before = self.events()
+        self.invoke('tick')
+        self.assertEqual(before, self.events())
+        self.advance()
+        self.invoke('tick', mode='paid', status=1)
+        self.invoke('tick')
+        self.assertEqual(self.events().count('notify '), 1)
+        self.assertNotIn('plan ', self.events())
+
+    def test_kill_before_pause_cleanup_settles_then_idle_until_due(self):
+        self.env['TEST_HAIKU'] = '1'
+        self.invoke(*self.first, '--profile', 'haiku-pilot-v1')
+        self.env['KILL_AT'] = 'pause-paused'
+        self.invoke('tick', mode='batch-limit', status=-signal.SIGKILL)
+        del self.env['KILL_AT']
+        self.invoke('tick', status=75)
+        self.assertFalse((self.home / 'city').exists())
+        self.assertEqual(self.run_state()['summary']['outcome'], 'paused')
+        calls = self.events()
+        self.invoke('tick')
+        self.assertEqual(calls, self.events())
+
+    def test_kill_at_each_pause_transition_preserves_limit_and_relaunches_once(self):
+        for point in ('pause-running', 'report', 'pause-paused', 'down'):
+            with self.subTest(point=point):
+                self.setUp()
+                self.env['TEST_HAIKU'] = '1'
+                self.invoke(*self.first, '--profile', 'haiku-pilot-v1')
+                self.env['KILL_AT'] = point
+                self.invoke('tick', mode='batch-limit', status=-signal.SIGKILL)
+                self.assertIn('limit', self.run_state()['tries'][-1])
+                del self.env['KILL_AT']
+                self.advance()
+                self.invoke('tick')
+                self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+                self.assertEqual(self.events().count('merge '), 1)
+                self.assertEqual(self.events().count('plan '), 1)
+                self.assertEqual(len([s for s in self.events() if s.startswith('launch ')]), 2)
+                self.assertNotIn('no_result', [t['outcome'] for t in self.run_state()['tries']])

@@ -9,9 +9,12 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
+from time import monotonic
 import uuid
 
-from infra.operator import haiku
+from infra.operator import haiku, worker_evidence
+from infra.operator.factory_limits import NoResult, Pause, Stop, reserve
 from infra.planner import preflight, runner
 from infra.reviewer import fix_planner
 from infra.oracle import export_candidate
@@ -23,18 +26,6 @@ IMAGE = 'sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967
 LOGIN_VOLUME = 'gascity-factory-auto-v5_city-home'
 PROFILE = 'auto-pilot-v1'
 TOOLS = '/opt/factory/pilot-workflow'
-
-
-class Stop(Exception):
-    """A result. Resume must show it, not try again."""
-
-
-class Pause(Exception):
-    """Resume after the weekly quota resets, without spending a try."""
-
-
-class NoResult(Exception):
-    """An interrupted tool, provider or Docker operation."""
 
 
 def digest(path):
@@ -127,22 +118,21 @@ def exclusive(city=None):
             raise Stop(f'factory_unhealthy: {name} already running')
 
 
-def claude_quota(image):
+def claude_quota(run):
     """Use the factory login for the probe, not the account signed in on the host."""
     name = f'gascity-planner-{uuid.uuid4().hex}'
     args = [*runner.cli_arguments(runner.HAIKU_MODEL), 'Reply OK']
-    probe = runner.container_command(name, image, 'bridge', args, entrypoint=runner.CLAUDE)
+    probe = runner.container_command(name, run.image, 'bridge', args, entrypoint=runner.CLAUDE)
     with tempfile.TemporaryDirectory() as temp:
         out = Path(temp) / 'quota.jsonl'
         try:
             status = runner.run_container(probe, name, out, Path(temp) / 'stderr', 60)
-            stream = runner.read_claude_stream(out.read_bytes())
+            data = out.read_bytes()
+            run.observe(data, status)
+            stream = runner.read_claude_stream(data)
             limits = stream['limits']
             if not limits:
                 raise NoResult('Claude quota check returned no rate_limit_event')
-            if any(info.get('isUsingOverage') is not False or info.get('overageStatus') != 'rejected'
-                   for info in limits):
-                raise Stop('Claude paid overage is in use or not disabled')
             runner.judge_claude(stream, status)
         except runner.Refused as exc:
             raise NoResult(f'Claude quota check failed: {exc}') from None
@@ -151,14 +141,13 @@ def claude_quota(image):
     used = week.get('utilization') if isinstance(week, dict) else None
     if type(used) not in (float, int) or not 0 <= used <= 1:
         raise NoResult('Claude weekly usage is missing or unreadable')
-    if used >= 0.85:
-        raise Pause('Claude weekly usage is at or above 85%')
+    reserve(run, used * 100, week.get('resetsAt'))
 
 
 def subscription(run, city=None):
     """Check the selected subscription before planning, review or worker dispatch."""
     if run.haiku:
-        return claude_quota(run.image)
+        return claude_quota(run)
     # The Cursor image has no usage command. Match both logins privately before using host usage.
     def login(*args):
         status = command(*args, check=False)
@@ -185,6 +174,7 @@ def subscription(run, city=None):
     mode = usage.get('payAsYouGo')
     if not isinstance(mode, dict) or mode.get('mode') != 'disabled':
         raise Stop('factory_unhealthy: pay-as-you-go must be disabled')
+    reserve(run, usage.get('usedPercent'), usage.get('resetsAt'))
 
 
 def plan(run):
@@ -283,7 +273,7 @@ def launch(seed_step, plan_step, run):
     since = running_since(project)
     if not since:
         raise NoResult('factory_unhealthy: city stopped before launch')
-    run.current.update(pilot=pilot, launched_at=since)
+    run.current.update(pilot=pilot, launched_at=since, dispatched=int(time.time()))
     run.save()
     result = command('docker', *inside, 'pilot-run', 'launch', pilot, output=run.out / 'launch.txt', check=False)
     if result.returncode:
@@ -292,44 +282,81 @@ def launch(seed_step, plan_step, run):
         raise NoResult('launch interrupted')
 
 
-def check_guard(city, run):
-    guard = command('docker', 'exec', city, f'{TOOLS}/{run.provider}-guard', 'status',
-                    output=run.out / 'guard.json', check=False)
-    if not guard.stdout and guard.returncode:
+def guard_status(city, run):
+    result = command('docker', 'exec', city, f'{TOOLS}/{run.provider}-guard', 'status', check=False, timeout=20)
+    if not result.stdout and result.returncode:
         raise NoResult('guard unavailable')
-    if parse(guard.stdout, 'guard_held').get('guard') != 'clear' or guard.returncode:
+    status = parse(result.stdout, 'guard_held')
+    (run.out / 'guard.json').write_text(json.dumps(worker_evidence.guard_summary(status)) + '\n')
+    if result.returncode:
         raise Stop('guard_held')
+    return status
+
+
+def check_guard(city, run):
+    if guard_status(city, run).get('guard') != 'clear':
+        raise Stop('guard_held')
+
+
+def diagnostics(run, record, *, worker=True):
+    launched = run.latest(record['waiting_for'])
+    city = launched['project'] + '-city-1'
+    directory = run.path / record['directory']
+    if worker:
+        worker_evidence.worker_log(command, city, directory, run.haiku)
+    try:
+        report = command('docker', 'exec', city, 'pilot-run', 'report', launched['pilot'], check=False)
+        lines = worker_evidence.report_lines(report.stdout)
+        (directory / 'report.txt').write_text('\n'.join(lines) + '\n')
+        return report, [line for line in lines if ' attempt ' in line]
+    except (OSError, subprocess.SubprocessError):
+        return None, []
 
 
 def wait(launch_step, run):
     launched = run.latest(launch_step)
     project, pilot = launched['project'], launched['pilot']
-    run.current.update(project=project, waiting_for=launch_step)
-    run.save()
     run.file(launch_step, 'launch.txt')
-    inside = ('docker', 'exec', project + '-city-1')
-    result = command(*inside, 'pilot-run', 'wait', pilot, '--timeout', '95m', timeout=6000,
-                     output=run.out / 'wait.txt', check=False)
+    city = project + '-city-1'
+    remaining = 95 * 60
+    deadline = monotonic() + remaining
+    while True:
+        result = command('docker', 'exec', city, 'pilot-run', 'wait', pilot, '--timeout', f'{min(60, remaining)}s',
+                         timeout=180, output=run.out / 'wait.txt', check=False)
+        remaining = int(deadline - monotonic())
+        if result.returncode and b'pilot-run: wait interrupted' in result.stderr:
+            raise NoResult('wait interrupted')
+        try:
+            status = guard_status(city, run)
+            if status.get('guard') == 'hold' and running_since(project) == launched['launched_at']:
+                if limit := worker_evidence.held_limit(status, run.provider, launched):
+                    run.pause(limit)
+            if result.returncode == 2 and remaining > 0 and status.get('guard') in ('clear', 'inflight'):
+                continue
+            guard_error = None if status.get('guard') == 'clear' else Stop('guard_held')
+        except (Stop, NoResult, OSError, subprocess.SubprocessError) as exc:
+            if result.returncode == 2 and remaining > 0 and not isinstance(exc, Stop):
+                continue
+            guard_error = exc
+        break
     failure = None
-    if result.returncode == 2:
+    if result.returncode == 2 and remaining <= 0:
         failure = 'batch_timeout'
     elif result.returncode == 1 and result.stdout.startswith(f'Run {pilot}:'.encode()):
         failure = 'batch_failed'
-    elif result.returncode and b'pilot-run: wait interrupted' in result.stderr:
-        raise NoResult('wait interrupted')
+    elif isinstance(guard_error, Stop):
+        failure = str(guard_error)
     if failure:
         run.finish(run.current, 'fail', failure)  # Diagnostics can fail or be interrupted.
-    try:
-        report = command(*inside, 'pilot-run', 'report', pilot, output=run.out / 'report.txt', check=False)
-        if failure == 'batch_failed':
-            lines = [line for line in report.stdout.decode(errors='replace').splitlines() if ' attempt ' in line]
-            failure += ': ' + (lines[-1] if lines else 'see report.txt')
-        check_guard(project + '-city-1', run)
-    except (Stop, NoResult, KeyboardInterrupt, OSError, subprocess.SubprocessError):
-        if not failure:
-            raise
+    report, attempts = diagnostics(run, run.current, worker=bool(result.returncode or guard_error))
     if failure:
+        if failure == 'batch_failed':
+            failure += ': ' + (attempts[-1] if attempts else 'see report.txt')
         raise Stop(failure)
+    if guard_error:
+        raise guard_error
+    if report is None:
+        raise NoResult('report unavailable')
     if result.returncode or report.returncode:
         if b'pilot-run:' in result.stderr + report.stderr:
             raise Stop('batch_failed: see wait.txt and report.txt')
@@ -418,8 +445,6 @@ def check_lineage(run, bundle, plan_path, spec, chain):
 
 
 def collect(seed_step, plan_step, launch_step, run):
-    run.current['project'] = run.latest(launch_step)['project']
-    run.save()
     base = run.latest(seed_step)['seed']
     plan_path = run.file(plan_step, 'plan.json')
     chain = verify(run, launch_step, plan_path, base)
