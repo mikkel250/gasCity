@@ -142,11 +142,12 @@ def fake_command():
                     tree='a' * 40, branch='stockroom-' + '9' * 40, upstream=arg('target'),
                     fork='mikkel250-alt/gascity-stockroom-pilot')
 
-    def merge(target, receipt):
+    def merge(target, receipt, *, recover):
         assert target.base == receipt['base'] == (home / 'base').read_text()
         assert target.upstream == receipt['upstream'] and receipt['candidate'] == '9' * 40
         assert receipt['url'] == URL and receipt['reason'] == 'pass'
         event('read-pr')
+        assert recover == (home / 'merged').exists()
         if mode == 'merge-drift':
             raise stockroom.Refused('base_drift')
         if not (home / 'merged').exists():
@@ -371,8 +372,8 @@ def fake_command():
           patch.object(batch.export_candidate, 'export', export),
           patch.object(batch.lineage, 'run', lineage), patch.object(review_steps, 'review', review),
           patch.object(review_steps, 'plan_fix', fix_plan), patch.object(review_steps, 'recheck', recheck),
-          patch.object(stockroom, 'run', publisher), patch.object(stockroom, 'merge', merge, create=True),
-          patch.object(stockroom, 'sync_fork', sync_fork, create=True)):
+          patch.object(stockroom, 'run', publisher), patch.object(stockroom, 'merge', merge),
+          patch.object(stockroom, 'sync_fork', sync_fork)):
         runpy.run_path(str(ROOT / 'infra/operator/factory-run'), run_name='__main__')
 
 

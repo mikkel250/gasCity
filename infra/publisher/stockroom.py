@@ -21,8 +21,22 @@ from publisher.catalog import Refused, git  # noqa: E402
 REPOSITORY = PREVIEW = 'gascity-stockroom-pilot'
 UPSTREAM_ID = 1521062631
 FORK_ID = 1521062715
+MERGEABLE = frozenset({'mikkel250/gascity-stockroom-pilot'})
 RUN_OPTIONS = ('run_id', 'bundle', 'plan', 'chain', 'lineage')
 DIGESTS = {'plan_sha256', 'spec_sha256', 'bundle_sha256'}
+
+
+def target_for(base):
+    return pub.Target(base, REPOSITORY or PREVIEW, UPSTREAM_ID, FORK_ID, frozenset(), True, 'stockroom-')
+
+
+def merge_target(base, upstream):
+    target = target_for(base)
+    if not (REPOSITORY and UPSTREAM_ID and FORK_ID):
+        raise Refused('target_not_configured')
+    if upstream != target.upstream or upstream not in MERGEABLE or target.repo.casefold() == 'gascity':
+        raise Refused('wrong_target')
+    return target
 
 
 def packets_complete(packets, expected, *, clean):
@@ -206,6 +220,88 @@ def check(args, target, root, result):
     return repo
 
 
+def verify_checks(token, repository, sha):
+    path = f'/repos/{repository}/commits/{sha}'
+    checks = pub.api(token, path + '/check-runs?filter=all&per_page=100')
+    status = pub.api(token, path + '/status?per_page=100')
+    # Refuse truncated lists. GitHub reports pending even for a commit with no statuses.
+    try:
+        runs, statuses = checks['check_runs'], status['statuses']
+        if (not isinstance(runs, list) or type(checks['total_count']) is not int or checks['total_count'] != len(runs)
+                or any(r['head_sha'] != sha or r['status'] != 'completed' or r['conclusion'] != 'success' for r in runs)
+                or not isinstance(statuses, list) or type(status['total_count']) is not int
+                or status['total_count'] != len(statuses) or status['sha'] != sha
+                or status['state'] != ('success' if statuses else 'pending')
+                or any(s['state'] != 'success' for s in statuses)):
+            raise Refused('checks_not_passed')
+    except (TypeError, KeyError):
+        raise Refused('checks_not_passed') from None
+
+
+def merge(target, receipt, *, recover=False):
+    """Merge the published head once, or verify the result of an interrupted request."""
+    target = merge_target(target.base, target.upstream)
+    upstream, base = target.upstream, target.base
+    number, sha = receipt.get('number'), receipt.get('candidate')
+    if (receipt.get('reason') != 'pass' or receipt.get('state') != 'open_pr'
+            or type(number) is not int or number <= 0 or receipt.get('url') != f'https://github.com/{upstream}/pull/{number}'
+            or receipt.get('upstream') != upstream or receipt.get('fork') != target.fork or receipt.get('base') != base
+            or not pub.SHA.fullmatch(sha or '') or not pub.SHA.fullmatch(receipt.get('tree') or '')
+            or receipt.get('branch') != target.branch_prefix + sha):
+        raise Refused('pr_mismatch')
+    token = pub.publisher_token('mikkel250')
+    if pub.api(token, '/user')['login'] != 'mikkel250':
+        raise Refused('wrong_actor')
+    path = f'/repos/{upstream}/pulls/{number}'
+    pr = pub.api(token, path)
+    if not pr:
+        raise Refused('pr_mismatch')
+    head, dest = pr['head'], pr['base']
+    if (type(pr['number']) is not int or pr['number'] != number or dest['ref'] != 'main'
+            or dest['repo']['id'] != target.upstream_id or dest['repo']['full_name'] != upstream
+            or head['repo']['id'] != target.fork_id or head['repo']['full_name'] != target.fork
+            or head['sha'] != sha or head['ref'] != receipt['branch']):
+        raise Refused('pr_mismatch')
+    if recover and pr['merged'] is True and pr['state'] == 'closed':
+        commit = pr['merge_commit_sha']
+    else:
+        if (pr['merged'] is not False or pr['state'] != 'open' or pr['draft'] is not False
+                or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False):
+            raise Refused('pr_mismatch')
+        if dest['sha'] != base:
+            raise Refused('base_drift')
+        verify_checks(token, upstream, sha)
+        verify_checks(token, target.fork, sha)
+        pub.verify_ref(token, upstream, 'main', base)
+        result = pub.api(token, path + '/merge', dict(sha=sha, merge_method='merge'), method='PUT')
+        if result['merged'] is not True:
+            raise Refused('merge_refused')
+        commit = result['sha']
+    if not pub.SHA.fullmatch(commit or ''):
+        raise Refused('merge_mismatch')
+    actual = pub.api(token, f'/repos/{upstream}/git/commits/{commit}')
+    if (not actual or actual['sha'] != commit or actual['tree']['sha'] != receipt['tree']
+            or [parent['sha'] for parent in actual['parents']] != [base, sha]):
+        raise Refused('merge_mismatch')
+    pub.verify_ref(token, upstream, 'main', commit)
+    return commit
+
+
+def sync_fork(target, commit):
+    target = merge_target(target.base, target.upstream)
+    token = pub.publisher_token()
+    pub.verify_actor(pub.api(token, '/user'))
+    fork = pub.api(token, f'/repos/{target.fork}')
+    if (not fork or fork['id'] != target.fork_id or fork['full_name'] != target.fork
+            or fork['parent']['id'] != target.upstream_id):
+        raise Refused('wrong_repository')
+    pub.verify_ref(token, target.upstream, 'main', commit)
+    ref = pub.api(token, f'/repos/{target.fork}/git/ref/heads/main')
+    if ref['object']['sha'] != commit:
+        pub.api(token, f'/repos/{target.fork}/git/refs/heads/main', dict(sha=commit, force=False), method='PATCH')
+    pub.verify_ref(token, target.fork, 'main', commit)
+
+
 def run(argv):
     parser = pub.VerdictParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -225,7 +321,7 @@ def run(argv):
         args = parser.parse_args(argv)
         if args.publish and not (REPOSITORY and UPSTREAM_ID and FORK_ID):
             raise Refused('target_not_configured')
-        target = pub.Target(args.base, REPOSITORY or PREVIEW, UPSTREAM_ID, FORK_ID, frozenset(), True, 'stockroom-')
+        target = target_for(args.base)
         if args.target != target.upstream:
             raise Refused('wrong_target')
         if len({getattr(args, 'fix_' + key) is None for key in RUN_OPTIONS}) != 1:

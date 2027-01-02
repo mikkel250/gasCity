@@ -262,7 +262,26 @@ class StockroomTests(catalog.Fixture):
         self.assertEqual(self.fork_refs(), f'{self.base} refs/heads/main')
         self.assertFalse(self.posts)
 
+    def test_merge_requires_explicit_target_even_when_publishing_is_configured(self):
+        with mock.patch.object(stockroom, 'MERGEABLE', frozenset()):
+            with self.assertRaises(pub.Refused) as refused:
+                stockroom.merge_target(self.base, self.target.upstream)
+            self.assertEqual(refused.exception.reason, 'wrong_target')
+            with self.assertRaises(pub.Refused) as refused:
+                stockroom.merge(self.target, {})
+            self.assertEqual(refused.exception.reason, 'wrong_target')
+        with mock.patch.multiple(stockroom, REPOSITORY='gasCity', MERGEABLE={'mikkel250/gasCity'}):
+            with self.assertRaises(pub.Refused) as refused:
+                stockroom.merge_target(self.base, 'mikkel250/gasCity')
+            self.assertEqual(refused.exception.reason, 'wrong_target')
+        with mock.patch.object(stockroom, 'FORK_ID', None):
+            with self.assertRaises(pub.Refused) as refused:
+                stockroom.merge_target(self.base, self.target.upstream)
+            self.assertEqual(refused.exception.reason, 'target_not_configured')
+        self.token.assert_not_called()
+
     def open_pr(self):
+        self.enterContext(mock.patch.multiple(stockroom, **self.config))
         self.candidate()
         self.receipt = self.publish()
         self.assertEqual(self.receipt['state'], 'open_pr')
@@ -278,6 +297,7 @@ class StockroomTests(catalog.Fixture):
         self.owner = dict(login='mikkel250')
         self.checks = dict(total_count=0, check_runs=[])
         self.status = dict(total_count=0, state='pending', statuses=[], sha=self.head)
+        self.fork_checks, self.fork_status = self.checks.copy(), self.status.copy()
         self.writes = []
         self.token.side_effect = lambda actor=pub.ACTOR: {'mikkel250': 'owner', pub.ACTOR: 'test-token'}[actor]
         self.api.side_effect = self.merge_api
@@ -311,15 +331,16 @@ class StockroomTests(catalog.Fixture):
             return self.pull
         if path == upstream + '/git/commits/' + self.merged:
             return self.commit_data
-        if path == upstream + f'/commits/{self.head}/check-runs?filter=all&per_page=100':
-            return self.checks
-        if path == upstream + f'/commits/{self.head}/status?per_page=100':
-            return self.status
+        for repo, checks, status in ((upstream, self.checks, self.status), (fork, self.fork_checks, self.fork_status)):
+            if path == repo + f'/commits/{self.head}/check-runs?filter=all&per_page=100':
+                return checks
+            if path == repo + f'/commits/{self.head}/status?per_page=100':
+                return status
         return self.github('test-token', path)
 
-    def merge_refused(self, reason):
+    def merge_refused(self, reason, *, recover=False):
         with self.assertRaises(pub.Refused) as refused:
-            stockroom.merge(self.target, self.receipt)
+            stockroom.merge(self.target, self.receipt, recover=recover)
         self.assertEqual(refused.exception.reason, reason)
 
     def test_merge_and_fast_forward_with_separate_logins(self):
@@ -336,6 +357,7 @@ class StockroomTests(catalog.Fixture):
         self.open_pr()
         head, base = self.pull['head'], self.pull['base']
         for change in (dict(number=43), dict(draft=True), dict(state='closed'), dict(auto_merge={}),
+                       dict(state='closed', merged=True, merge_commit_sha=self.merged),
                        dict(base=dict(base, ref='other')), dict(base=dict(base, repo=dict(base['repo'], id=0))),
                        dict(base=dict(base, repo=dict(base['repo'], full_name='mikkel250/gasCity'))),
                        dict(head=dict(head, repo=dict(head['repo'], id=0))),
@@ -364,7 +386,7 @@ class StockroomTests(catalog.Fixture):
             with self.subTest(state=state), mock.patch.dict(self.status, total_count=1, state=state,
                                                            statuses=[dict(state=state)]):
                 self.merge_refused('checks_not_passed')
-        for response in (self.checks, self.status):
+        for response in (self.checks, self.status, self.fork_checks, self.fork_status):
             with self.subTest(response=response), mock.patch.dict(response, total_count=101):
                 self.merge_refused('checks_not_passed')
         self.assertFalse(self.writes)
@@ -373,16 +395,28 @@ class StockroomTests(catalog.Fixture):
         self.open_pr()
         self.lose_response = True
         self.merge_refused('transport_error')
-        self.assertEqual(stockroom.merge(self.target, self.receipt), self.merged)
+        self.assertEqual(stockroom.merge(self.target, self.receipt, recover=True), self.merged)
         for change in (dict(sha=self.base), dict(tree=dict(sha=self.head)), dict(parents=[dict(sha=self.base)]),
                        dict(parents=[dict(sha=self.tree), dict(sha=self.head)]),
                        dict(parents=[dict(sha=self.base), dict(sha=self.tree)])):
             with self.subTest(change=change), mock.patch.dict(self.commit_data, change):
-                self.merge_refused('merge_mismatch')
+                self.merge_refused('merge_mismatch', recover=True)
         with mock.patch.dict(self.pull['head'], sha=self.base):
-            self.merge_refused('pr_mismatch')
+            self.merge_refused('pr_mismatch', recover=True)
         self.upstream = self.base
-        self.merge_refused('base_drift')
+        self.merge_refused('base_drift', recover=True)
+        self.assertEqual(self.writes, ['PUT'])
+
+    def test_merge_refuses_wrong_bot_or_replaced_fork_before_sync(self):
+        self.open_pr()
+        stockroom.merge(self.target, self.receipt)
+        with mock.patch.dict(self.account, id=1), self.assertRaises(pub.Refused) as refused:
+            stockroom.sync_fork(self.target, self.merged)
+        self.assertEqual(refused.exception.reason, 'wrong_actor')
+        self.fork_id = 1
+        with self.assertRaises(pub.Refused) as refused:
+            stockroom.sync_fork(self.target, self.merged)
+        self.assertEqual(refused.exception.reason, 'wrong_repository')
         self.assertEqual(self.writes, ['PUT'])
 
     def test_merge_verifies_result_before_sync_and_reads_back_fork(self):
