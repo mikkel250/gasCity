@@ -588,16 +588,18 @@ def main():
     os.umask(0o077)
     os.environ['DOCKER_CONTEXT'] = batch.CONTEXT
     ROOT.mkdir(parents=True, exist_ok=True)
-    with (ROOT / 'lock').open('a') as lock:
+    queueing = args.command == 'queue'
+    # Runs only read queue.json, and it is replaced whole, so adding or showing need not wait for a run.
+    with (ROOT / ('queue.lock' if queueing else 'lock')).open('a') as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if queueing else fcntl.LOCK_NB))
         except BlockingIOError:
             if args.command == 'tick':
                 return 0
             parser.exit(1, 'another factory-run is active\n')
         if args.command == 'tick':
             return tick()
-        if args.command == 'queue':
+        if queueing:
             if args.action == 'add':
                 queue.add(ROOT, args)
             else:

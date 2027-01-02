@@ -64,6 +64,8 @@ class TickTests(unittest.TestCase):
                 self.invoke('tick')
                 self.assertIn('active', self.invoke(*self.new, status=1))
                 self.assertEqual(self.events(), ['queued ', 'info '])
+                self.assertIn('Already queued', self.invoke(*self.first))
+                self.assertIn(self.queue()[0]['id'], self.invoke('queue', 'show'))
             finally:
                 _, errors = active.communicate('continue\n', timeout=15)
             self.assertEqual(active.returncode, 0, errors)

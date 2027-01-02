@@ -122,7 +122,7 @@ python3 "$factory" queue show
 python3 "$factory" tick
 ```
 
-Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. Pick Haiku explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches the previous merge into a private Git repository. It checks the commit, both parents and the file tree before building. It doesn't change your checkout. The first item that needs help stops the queue.
+Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. You can add and show specs while a run is active. Pick Haiku explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches the previous merge into a private Git repository. It checks the commit, both parents and the file tree before building. It doesn't change your checkout. The first item that needs help stops the queue.
 
 One `tick` resumes due work or starts one queued spec. It does nothing if busy or idle. Runs started before this feature need a manual `resume ID` first. If Docker is down, it tries to open Docker Desktop and waits about a minute. It spends no try and sends one notification after three failed ticks. It also notifies you when a run needs help. Check `queue show` and `run.json`. A queued interrupted step gets one retry. Check a failed merge by hand with `resume ID`.
 
