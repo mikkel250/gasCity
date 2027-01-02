@@ -617,7 +617,7 @@ def read_stream(data):
 
 def read_claude_stream(data, tools=()):
     """Claude reports the subscription as 'none' and names models in messages and result.modelUsage too."""
-    seen = dict(models=[], api_key_sources=[], text=None, result=None, limits=[], failure=None)
+    seen = dict(models=[], api_key_sources=[], text=None, result=None, limits=[], failure=None, complete=False)
     try:
         for line in data.split(b'\n'):
             if not line.strip():
@@ -666,6 +666,7 @@ def read_claude_stream(data, tools=()):
                 seen['failure'] = 'tool_used'
             if kind == 'error' or event.get('error') or event.get('is_error') or event.get('errors'):
                 seen['failure'] = 'provider_error'
+        seen['complete'] = True
     except (ValueError, TypeError, RecursionError):
         seen['failure'] = seen['failure'] or 'no_result'
     return seen

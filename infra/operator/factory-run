@@ -11,15 +11,19 @@ import re
 import signal
 import subprocess
 import sys
+import traceback
 import uuid
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from infra.operator import batch_steps as batch  # noqa: E402
+from infra.operator import factory_limits as limits  # noqa: E402
+from infra.operator import factory_queue as queue  # noqa: E402
 from infra.publisher import stockroom  # noqa: E402
 from infra.reviewer import review_steps  # noqa: E402
 
 ROOT = Path.home() / '.local/state/gascity/factory-runs'
+SECRET = re.compile(r'sk-ant-[\w-]+|gh[a-z]_\w+|github_pat_\w+|[^\s@]+@[^\s@]+')
 
 
 def now():
@@ -30,6 +34,7 @@ class Run:
     def __init__(self, path, data):
         self.path, self.data = path, data
         self.tries = data['tries']
+        self.stops = limits.settings(path.parent)
         self.merge_target = None
         if data.get('merge'):
             try:
@@ -52,10 +57,14 @@ class Run:
                 raise batch.Stop(str(exc)) from None
         self.seed, self.plan, self.collect = ('lineage',) * 3 if data.get('candidate') else ('seed', 'plan', 'collect')
 
+    @property
+    def repo(self):
+        if self.data.get('parent'):
+            return self.path / self.latest('fetch-base')['directory'] / 'base.git'
+        return Path(self.data['repo'])
+
     def save(self):
-        temp = self.path / '.run.tmp'
-        temp.write_text(json.dumps(self.data, indent=2) + '\n')
-        temp.replace(self.path / 'run.json')
+        queue.save(self.path / 'run.json', self.data)
 
     def latest(self, name):
         return next(t for t in reversed(self.tries) if t['step'] == name)
@@ -73,28 +82,78 @@ class Run:
         record.update(end=now(), outcome=outcome, reason=reason, hashes=hashes)
         self.save()
 
+    def observe(self, data, status):
+        try:
+            limit = limits.claude_call(data, status)
+        except batch.Stop as exc:
+            # The reviewer can translate exceptions into a generic no_result. Keep the billing stop final.
+            self.current['billing_stop'] = str(exc)
+            self.save()
+            raise
+        if limit:
+            self.pause(limit)
+
+    def pause(self, limit):
+        reason = f"{limit['provider']} {limit['window']} {limit['kind']}"
+        if limit['kind'] == 'reserve':
+            reason += f" at {limit['record']['stopPercent']}%"
+        else:
+            # A repeated launch of the same batch is not new progress.
+            passed = sorted({t['step'] for t in self.tries if t['outcome'] == 'pass'})
+            previous = next((t for t in reversed(self.tries) if 'progress' in t), None)
+            if previous and not set(passed).difference(previous['progress']):
+                reason = 'needs_person: two limits without progress: ' + reason
+            self.current['progress'] = passed
+        self.current.update(limit=limit, until=limits.utc(limit['reset']), reason=reason)
+        self.save()  # A kill before finish must not turn a recorded refusal into a spent try.
+        raise batch.Pause(reason)
+
+    def settle_limit(self, record):
+        if record.get('waiting_for'):
+            batch.diagnostics(self, record)
+            launch = self.latest(record['waiting_for'])
+            launch.update(outcome='invalidated', reason=record['reason'])
+        self.finish(record, 'paused', record['reason'])
+
     def attempt(self, name, number, work):
         self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
                             outcome='running', reason=None, hashes={}, profile=self.profile, requested_model=self.model,
-                            model_reason='only approved profile with quota')
+                            subscription=self.provider, model_reason='only approved profile with quota')
         if name == 'merge':
             self.current['merge_requested'] = False
+        if name in ('wait', 'fix-wait'):
+            launch = self.latest(name.replace('wait', 'launch'))
+            self.current.update(project=launch['project'], waiting_for=launch['step'])
+        if name in ('collect', 'fix-collect'):
+            self.current['project'] = self.latest(name.replace('collect', 'launch'))['project']
         self.out = self.path / self.current['directory']
         self.data.pop('summary', None)
         self.tries.append(self.current)
         self.save()
         print(f'{name}: {self.out}', flush=True)
+        observer = batch.haiku.observe_call.set(self.observe if self.haiku else None)
         try:
             self.out.mkdir()
             work(self)
         except batch.Pause as exc:
-            self.finish(self.current, 'paused', str(exc))
+            outcome, reason = 'paused', str(exc)
         except batch.Stop as exc:
-            self.finish(self.current, 'fail', str(exc))
+            outcome, reason = 'fail', str(exc)
         except (batch.NoResult, KeyboardInterrupt, OSError, subprocess.SubprocessError) as exc:
-            self.finish(self.current, 'no_result', str(exc) or 'interrupted')
+            if self.current['outcome'] == 'fail':  # Recorded before diagnostics, which were then interrupted.
+                outcome, reason = 'fail', self.current['reason']
+            else:
+                outcome, reason = 'no_result', str(exc) or 'interrupted'
         else:
-            self.finish(self.current, 'pass', None)
+            outcome, reason = 'pass', None
+        finally:
+            batch.haiku.observe_call.reset(observer)
+        if 'billing_stop' in self.current:
+            self.finish(self.current, 'fail', self.current['billing_stop'])
+        elif 'limit' in self.current:
+            self.settle_limit(self.current)
+        else:
+            self.finish(self.current, outcome, reason)
 
     def summary(self, outcome, reason=None):
         latest = {t['step']: t for t in self.tries}
@@ -111,6 +170,8 @@ class Run:
                        review=review.get('result', review.get('outcome')),
                        fix=repair.get('result', repair.get('outcome')),
                        total_seconds=round(elapsed.total_seconds(), 2))
+        if last.get('until'):
+            summary['until'] = last['until']
         if last['step'] in ('merge', 'sync-fork'):
             summary.update(candidate=latest['publish']['head'], url=latest['publish']['url'])
             if 'merge_commit' in latest['merge']:
@@ -125,26 +186,42 @@ class Run:
 
     def stopped(self, record, reason):
         print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
-        self.summary('needs_person' if reason.startswith('needs_person') else record['outcome'], reason)
-        if record['step'] == 'merge':
-            return 1
-        retry = record['outcome'] == 'no_result' and not reason.startswith('needs_person')
+        needs_person = reason.startswith('needs_person')
+        retry = record['outcome'] == 'no_result' and not needs_person
         if retry and record.get('waiting_for'):
             print('Leaving the factory running; resume to wait again.', file=sys.stderr)
         elif retry and record['step'] in ('collect', 'fix-collect'):
             batch.stop(record.get('project'))
         else:
+            if not retry:
+                batch.remove_one_shots(record)
             batch.down(record.get('project'))
-        return 1
+        # A summary makes the run idle. Publish it only after cleanup, which can itself fail or be interrupted.
+        self.summary('needs_person' if needs_person else record['outcome'], reason)
+        return 75 if record['outcome'] == 'paused' and not needs_person else 1
 
     def recover(self):
         last = self.tries[-1]
+        if last['outcome'] == 'running' and 'billing_stop' in last:
+            self.finish(last, 'fail', last['billing_stop'])
+        if last['outcome'] == 'running' and 'limit' in last:
+            self.settle_limit(last)
+        if last['outcome'] == 'paused':
+            if last['reason'].startswith('needs_person'):
+                return self.stopped(last, last['reason'])
+            if not limits.due(last, self.stops):
+                if 'summary' not in self.data:
+                    return self.stopped(last, last['reason'])
+                print(f"paused until {last['until']}")
+                return 75
         if last['outcome'] == 'fail':
             return self.stopped(last, last['reason'])
         if last['outcome'] == 'running':
             self.finish(last, 'no_result', 'interrupted')
         if last['step'] == 'merge':
             return  # Read back a possible merge even after both requests were spent.
+        if last['outcome'] == 'paused':
+            batch.remove_one_shots(last)
         if last['outcome'] == 'paused' or (last['step'] in ('collect', 'fix-collect') and last['outcome'] == 'pass'):
             batch.down(last.get('project'))  # Cleanup itself may have been interrupted.
         if last['outcome'] == 'no_result':
@@ -158,9 +235,8 @@ class Run:
                 except batch.Stop as exc:
                     self.finish(last, 'fail', str(exc))
                     return self.stopped(last, str(exc))
-            if last['step'] != 'sync-fork':
-                batch.contain(last)
-            if sum(t['step'] == last['step'] and t['outcome'] != 'paused' for t in self.tries) >= 2:
+            batch.contain(last)
+            if sum(t['step'] == last['step'] and t['outcome'] not in ('paused', 'invalidated') for t in self.tries) >= 2:
                 return self.stopped(last, 'needs_person: ' + last['reason'])
             if last['step'] in ('launch', 'fix-launch'):
                 batch.down(last.get('project'))
@@ -184,21 +260,30 @@ class Run:
         if launch['outcome'] == 'no_result':
             batch.down(launch['project'])
 
+    def pending_seconds(self):
+        for t in reversed(self.tries):
+            if t['reason'] != 'checks_pending':
+                break
+            first = t
+        return (datetime.fromisoformat(self.current['end']) - datetime.fromisoformat(first['start'])).total_seconds()
+
     def run(self):
-        if self.tries and self.recover():
-            return 1
+        if self.tries and (status := self.recover()):
+            return status
         for name, work in workflow(self):
             prior = [t for t in self.tries if t['step'] == name]
             if prior and prior[-1]['outcome'] == 'pass':
                 continue
             # Merge enforces its own budget immediately before each PUT.
-            spent = 0 if name == 'merge' else sum(t['outcome'] != 'paused' for t in prior)
+            spent = 0 if name == 'merge' else sum(t['outcome'] not in ('paused', 'invalidated') for t in prior)
             if spent >= 2:
                 return self.stopped(prior[-1], 'needs_person: ' + prior[-1]['reason'])
             self.attempt(name, len(prior) + 1, work)
             if self.current['outcome'] != 'pass':
                 reason = self.current['reason']
-                if spent and self.current['outcome'] == 'no_result':
+                # A person decides after an hour, but the record stays resumable.
+                if (spent and self.current['outcome'] == 'no_result'
+                        or reason == 'checks_pending' and self.pending_seconds() >= 3600):
                     reason = 'needs_person: ' + reason
                 return self.stopped(self.current, reason)
             if name in ('collect', 'fix-collect'):
@@ -308,7 +393,7 @@ def review_result(record, result):
 def publish(run):
     fixed = run.latest('review')['result'] == 'fix_needed'
     send = run.data['publish']
-    args = ['--publish' if send else '--check-only', '--repo', run.data['repo'], '--base', run.data['base'],
+    args = ['--publish' if send else '--check-only', '--repo', str(run.repo), '--base', run.data['base'],
             '--target', run.data['target'], '--review', str(run.file('recheck' if fixed else 'review', 'outcome.json'))]
     prefixes = ('', 'fix-') if fixed else ('',)
     for prefix in prefixes:
@@ -378,6 +463,8 @@ def workflow(run):
     if run.data.get('candidate'):
         yield 'lineage', import_candidate
     else:
+        if run.data.get('parent'):
+            yield 'fetch-base', queue.fetch_base
         yield 'seed', batch.seed
         yield 'plan', batch.plan
         yield from batch.steps('seed', 'plan')
@@ -394,8 +481,7 @@ def workflow(run):
 
 def new(args):
     path = ROOT / uuid.uuid4().hex[:16]
-    run = Run(path, dict(profile=args.profile, repo=str(args.repo.resolve()), base=args.base, target=args.target,
-                         publish=args.publish or args.merge, merge=args.merge,
+    run = Run(path, dict(queue.options(args),
                          candidate=str(args.candidate.resolve()) if args.candidate else None,
                          tries=[]))
     path.mkdir()
@@ -407,38 +493,188 @@ def new(args):
     return run
 
 
+def only_run(name=None):
+    """One unfinished run at a time, so none can block another's cleanup, factory or merge."""
+    for journal in sorted(ROOT.glob('*/run.json')):
+        other = journal.parent.name
+        if other != name and re.fullmatch('[a-f0-9]{16}', other):
+            data = queue.read(journal)
+            if data.get('automatic') and queue.unfinished(data):
+                raise batch.Stop(f'run {other} is unfinished; resume it, or park it if it is paused or interrupted')
+
+
+def park(path, data):
+    """Set a settled run aside. Its steps stay, and resume picks it up again."""
+    last = data['tries'][-1] if data['tries'] else {}
+    if data.get('summary', {}).get('outcome') not in ('paused', 'no_result'):
+        raise batch.Stop('only a paused or interrupted run can be parked')
+    if last['step'] in ('merge', 'sync-fork'):
+        raise batch.Stop('this run may have merged its PR; resume it')
+    if last['outcome'] != 'paused' and last['step'] in ('wait', 'collect', 'fix-wait', 'fix-collect'):
+        raise batch.Stop('this run may have a finished batch to read; resume it')
+    batch.remove_one_shots(last)
+    batch.down(last.get('project'))
+    Run(path, data).summary('parked', last['reason'])
+
+
+def needs_person(path, data, queued):
+    summary = data.get('summary', {})
+    outcome = summary.get('outcome')
+    if outcome == 'no_result' and (not queued or data['tries'][-1]['step'] == 'merge'):
+        message = 'interrupted. Check run.json and resume.'
+    elif outcome in ('fail', 'needs_person') or (queued and outcome in ('open_pr', 'ready to publish')):
+        message = f'{outcome}. Check run.json before continuing.'
+    else:
+        if outcome == 'paused' and summary['reason'].startswith('waiting for '):
+            queue.notify(ROOT, path.name + ':' + summary['reason'], f"Run {path.name}: {summary['reason']}.")
+        return False
+    queue.notify(ROOT, path.name + ':' + outcome, f'Run {path.name}: {message}')
+    return True
+
+
+def due(path, data, queued, stops):
+    if needs_person(path, data, queued):
+        return False
+    outcome = data.get('summary', {}).get('outcome')
+    if outcome in ('merged', 'open_pr', 'ready to publish', 'parked'):
+        return False
+    if not data['tries']:
+        return True
+    last = data['tries'][-1]
+    return last['outcome'] != 'paused' or not outcome or limits.due(last, stops)
+
+
+def next_work():
+    stops = limits.settings(ROOT)
+    items = queue.items(ROOT)
+    ids = {item['id'] for item in items}
+    unfinished = None
+    # Don't revive old, pre-tick runs. Unfinished steps include a kill after a pass but before its summary.
+    for journal in sorted(ROOT.glob('*/run.json')):
+        path = journal.parent
+        if path.name in ids or not re.fullmatch('[a-f0-9]{16}', path.name):
+            continue
+        data = queue.read(journal)
+        if not data.get('automatic'):
+            continue
+        if due(path, data, False, stops):
+            return path, data, None, None
+        if queue.unfinished(data):
+            unfinished = path.name
+    if items and unfinished:  # Its merge would move main, and its factory may still be up.
+        print('Queue waits for run', unfinished)
+        return None
+    previous = None
+    for item in items:
+        path = ROOT / item['id']
+        data = queue.read(path / 'run.json')
+        if data is None or due(path, data, True, stops):
+            return path, data, item, previous
+        if data.get('summary', {}).get('outcome') != 'merged':
+            break
+        previous = (path, data)
+    return None
+
+
+def tick():
+    try:
+        work = next_work()
+        if work is None:
+            queue.forget(ROOT, 'tick-error')
+            return 0
+        path, data, item, previous = work
+        if not queue.docker_ready(ROOT):
+            return 75
+        if data is None:
+            data = queue.start(ROOT, item, Run(*previous) if previous else None)
+        run = Run(path, data)
+        print(f'Run {path.name}: {path}', flush=True)
+        status = run.run()
+        needs_person(path, data, bool(item))
+        queue.forget(ROOT, 'tick-error')  # The next error is a new incident.
+        return status
+    except (batch.Stop, batch.NoResult, OSError, subprocess.SubprocessError, KeyError, ValueError,
+            TypeError, AttributeError, StopIteration) as exc:
+        reason = incident = str(exc)
+        if not isinstance(exc, (batch.Stop, batch.NoResult)):
+            # Messages can hold a command line or a random name, so the incident is the type and place.
+            place = [f for f in traceback.extract_tb(exc.__traceback__) if '/infra/' in f.filename][-1]
+            incident = f'{type(exc).__name__} at {Path(place.filename).name}:{place.lineno}'
+            reason = 'cannot read or advance factory work: ' + incident + ': ' + SECRET.sub('[masked]', str(exc))[:300]
+        try:
+            queue.notify(ROOT, 'tick-error: ' + incident, 'Factory tick stopped. Check its log, settings and run records.')
+        finally:  # A notice that fails must not hide the reason. main() prints it.
+            raise batch.Stop(reason) from None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest='command', required=True)
+    commands.add_parser('tick', allow_abbrev=False)
+    queued = commands.add_parser('queue', allow_abbrev=False).add_subparsers(dest='action', required=True)
+    add = queued.add_parser('add', allow_abbrev=False)
+    queued.add_parser('show', allow_abbrev=False)
+    queued.add_parser('clear', allow_abbrev=False)
+    add.add_argument('--spec', type=Path, required=True)
     start = commands.add_parser('new', allow_abbrev=False)
     inputs = start.add_mutually_exclusive_group(required=True)
     inputs.add_argument('--spec', type=Path)
     inputs.add_argument('--candidate', type=Path)
-    start.add_argument('--profile', choices=(batch.PROFILE, batch.runner.HAIKU_PROFILE), default=batch.PROFILE)
-    start.add_argument('--target', default='mikkel250/' + stockroom.PREVIEW)
-    start.add_argument('--repo', type=Path, required=True)
-    start.add_argument('--base', required=True, type=batch.runner.pattern(batch.runner.COMMIT, 'a full commit SHA'))
+    for command in (start, add):
+        command.add_argument('--profile', choices=(batch.PROFILE, batch.runner.HAIKU_PROFILE), default=batch.PROFILE)
+        command.add_argument('--target', default='mikkel250/' + stockroom.PREVIEW)
+        command.add_argument('--repo', type=Path, required=True)
+        command.add_argument('--base', required=command is start,
+                             type=batch.runner.pattern(batch.runner.COMMIT, 'a full commit SHA'))
     resume = commands.add_parser('resume', allow_abbrev=False)
-    for command in (start, resume):
+    parked = commands.add_parser('park', allow_abbrev=False)
+    for command in (start, add, resume):
         command.add_argument('--publish', action='store_true')
         command.add_argument('--merge', action='store_true', help='publish, merge and fast-forward the fork')
-    resume.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
+    for command in (resume, parked):
+        command.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.default_int_handler)
     os.umask(0o077)
     os.environ['DOCKER_CONTEXT'] = batch.CONTEXT
     ROOT.mkdir(parents=True, exist_ok=True)
-    with (ROOT / 'lock').open('a') as lock:
+    queueing = args.command == 'queue'
+    # Runs only read queue.json, and it is replaced whole, so adding or showing need not wait for a run.
+    # Clearing takes both locks.
+    with (ROOT / 'lock').open('a') as lock, (ROOT / 'queue.lock').open('a') as queue_lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if not queueing or args.action == 'clear':
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if queueing:
+                fcntl.flock(queue_lock, fcntl.LOCK_EX)
         except BlockingIOError:
+            if args.command == 'tick':
+                return 0
             parser.exit(1, 'another factory-run is active\n')
+        if args.command == 'tick':
+            return tick()
+        if queueing:
+            if args.action == 'add':
+                queue.add(ROOT, args)
+            elif args.action == 'clear':
+                queue.clear(ROOT)
+            else:
+                queue.show(ROOT)
+            return 0
         if args.command == 'new':
+            only_run()
             run = new(args)
         else:
             path = ROOT / args.id
-            data = json.loads((path / 'run.json').read_bytes())
+            data = queue.read(path / 'run.json')
+            if not data:
+                raise batch.Stop('run not started or not found')
+            if args.command == 'park':
+                park(path, data)
+                return 0
+            only_run(args.id)
+            data['automatic'] = True
             if args.merge:
                 data['merge'] = True
             run = Run(path, data)
@@ -447,6 +683,8 @@ def main():
                     parser.exit(1, 'this run is not ready to publish\n')
                 data['publish'] = True
             if args.publish or args.merge:
+                if data.get('summary', {}).get('outcome') in ('ready to publish', 'open_pr'):
+                    data.pop('summary')
                 run.save()
         print(f'Run {run.path.name}: {run.path}', flush=True)
         return run.run()
