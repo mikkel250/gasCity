@@ -290,10 +290,93 @@ class CodexCallTests(unittest.TestCase):
             auth.write_text(json.dumps(login))
             tokens = bridge.login_tokens(auth)
             self.assertEqual(set(tokens), {b'marker-access', b'marker-id'})
-            for echo in (*tokens, b'eyJheader.eyJbody.signature', b'sk-proj-' + b'x' * 40,
+            for echo in (*tokens, b'eyJheader.eyJbody.signature', b'sk-proj-' + b'x1' * 20,
                          br'{"text":"marker-\u0069d"}', br'{"text":"marker-\\u0069d"}'):
                 for streams in ((b'output', echo), (echo, b'warning')):
                     self.assertTrue(bridge.sensitive(streams, tokens))
+
+    def test_tokens_are_told_from_ordinary_words(self):
+        sensitive = runner.codex_exec.sensitive
+        for text in ('internal/task-scheduler-config-v2-2026.go', 'risk-assessment-framework', 'disk-usage-calculation-2',
+                     'risk-classification-rules.md', '#a-stockroom-task-from-its-approval-to-the-oracle-2', 'sk-short-1',
+                     r'C:\task-scheduler-configuration-v2', 'sk-assessment-framework-rules'):
+            for data in (text, json.dumps(text), json.dumps(json.dumps({'text': text}))):
+                self.assertFalse(sensitive((data.encode(),)), data)
+        body = 'Ab3' * 14
+        for token in (f'sk-{body}', f'sk-proj-{body}', f'sk-svcacct-{body}', f'sk-admin-{body}', f'sk-ant-api03-{body}-_AA',
+                      f'sk-unlisted-{body}', 'eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.c2ln'):
+            for before in ('', ' ', '"', 'key=', '/', '-', '_', '\n', '\t', '\r', '\b', '\f', '\0', '\u2028', '\u00e9'):
+                text = f'answer{before}{token}' if before else token
+                for data in (text, json.dumps(text), json.dumps(json.dumps({'text': text}))):
+                    self.assertTrue(sensitive((data.encode(),)), data)
+
+    def container(self, returncode=0, streams=(b'out', b'err'), error=None):
+        """Run the host's side of one Codex call. Only Docker and the pipes are replaced."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out, err = work / 'out', work / 'err'
+        child = mock.Mock(returncode=returncode)
+        state = json.dumps(dict(Status='exited', Error='', ExitCode=returncode)).encode()
+        with (mock.patch.object(runner, 'docker', return_value=state),
+              mock.patch.object(runner.subprocess, 'Popen', return_value=child),
+              mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(returncode=0, stderr=b'')),
+              mock.patch.object(runner.codex_exec, 'capture', side_effect=error, return_value=list(streams))):
+            try:
+                return runner.run_container(['docker', 'create', IMAGE, runner.CODEX_EXEC], 'codex-call', out, err, 5)
+            finally:
+                self.files = [path.read_bytes() for path in (out, err) if path.exists()]
+
+    def test_host_refuses_what_the_container_reports_and_saves_nothing(self):
+        self.assertEqual(self.container(3), 3)
+        self.assertEqual(self.files, [b'out', b'err'])
+        token = b'sk-proj-' + b'Ab3' * 14
+        for reason, options in (('credential_leak', dict(streams=(token, b''))), ('credential_leak', dict(streams=(b'', token))),
+                                ('credential_leak', dict(returncode=72)), ('auth', dict(returncode=70)),
+                                ('output_limit', dict(returncode=71)), ('output_limit', dict(error=OverflowError)),
+                                ('timeout', dict(error=subprocess.TimeoutExpired('codex', 5)))):
+            with self.subTest(reason=reason, options=options):
+                with self.assertRaisesRegex(runner.Refused, f'^{reason}:'):
+                    self.container(**options)
+                self.assertEqual(self.files, [])
+
+    def bridge(self, mode=0o400, **environment):
+        """Run the bridge's main() on a disposable login. Returns its status and the variables the CLI got, if it ran."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / '.codex').mkdir()
+        login, prompt, seen = home / '.codex/auth.json', home / 'prompt', home / 'seen'
+        login.write_text(json.dumps({'auth_mode': 'chatgpt', 'tokens': {
+            'access_token': 'marker-access', 'refresh_token': '', 'id_token': 'marker-id'}}))
+        login.chmod(mode)
+        prompt.write_bytes(b'')
+        cli = [sys.executable, '-c', 'import json, os, sys; json.dump(sorted(os.environ), open(sys.argv[1], "w"))', str(seen)]
+        with (mock.patch.dict(os.environ, {'HOME': str(home), **environment}),
+              mock.patch.object(sys, 'argv', ['codex_exec.py', '1000', '1000', *cli]),
+              mock.patch.object(runner.codex_exec, 'open', lambda path, kind: prompt.open(kind), create=True),
+              mock.patch.object(sys, 'stdout', io.TextIOWrapper(io.BytesIO())),
+              mock.patch.object(sys, 'stderr', io.TextIOWrapper(io.BytesIO()))):
+            status = runner.codex_exec.main()
+        return status, json.loads(seen.read_text()) if seen.exists() else None
+
+    def test_bridge_refuses_a_writable_login_before_the_cli_starts(self):
+        self.assertEqual(self.bridge(0o400)[0], 0)
+        self.assertEqual(self.bridge(0o600), (runner.codex_exec.AUTH, None))
+
+    def test_bridge_removes_every_variable_that_could_replace_the_login_or_endpoint(self):
+        for name in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'CODEX_HOME', 'CHATGPT_BASE_URL'):
+            status, names = self.bridge(**{name: 'planted', 'UNRELATED': 'kept'})
+            self.assertEqual(status, 0)
+            self.assertIn('UNRELATED', names)
+            self.assertNotIn(name, names)
+
+    def test_a_call_that_starts_no_turn_gives_no_result(self):
+        started = codex_stream().split(b'\n')[1:3]
+        nothing = json.dumps(runner.codex_exec.summary([])).encode()
+        for lines in ([nothing], [nothing, *started]):
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(b'\n'.join(lines) + b'\n', 1)
+        # Rejected logins and limits keep their own reasons even when the session record holds no turn.
+        for case, reason in (('auth', 'auth'), ('limit', 'quota')):
+            with self.assertRaisesRegex(runner.Refused, f'^{reason}:'):
+                self.judge(codex_stream(case, change=lambda events, session: session.pop(0)), 1)
 
     def test_capture_is_bounded_even_for_a_fast_exit(self):
         for pipe in (1, 2):

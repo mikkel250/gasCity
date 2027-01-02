@@ -10,7 +10,10 @@ import time
 
 
 AUTH, OVERFLOW, SECRET = 70, 71, 72
-TOKEN = re.compile(rb'(?<![\w-])eyJ[\w-]*\.[\w-]+\.[\w-]+|sk-[\w-]{16,}')
+# A JWT or an API key, never the end of a word such as task-scheduler-config. In JSON a token can follow an escape such as
+# \n, whose last character is a letter. Every key shape in use is longer than 20 characters and holds a digit.
+TOKEN = re.compile(rb'(?:(?<![A-Za-z0-9])|(?<=\\[bfnrt])|(?<=\\u[0-9a-fA-F]{4}))'
+                   rb'(?:eyJ[\w-]*\.[\w-]+\.[\w-]+|sk-(?=[\w-]*[0-9])[\w-]{20,})')
 ASCII_ESCAPE = re.compile(rb'\\{1,2}u00([0-7][a-fA-F0-9])')
 
 

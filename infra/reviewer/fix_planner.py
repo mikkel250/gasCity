@@ -150,6 +150,8 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
                 raise calls.Failed('prompt_too_large')
             sealed = runner.tree_digest(staging)
             record['profile'], record['model'] = runner.planner_profile(image, output)
+            if runner.provider(record['model']) == 'codex':
+                raise runner.Refused('invalid_profile', 'the fix planner cannot run Codex yet')
             runner.check_login(record['model'], login_volume)
             if expected_model is not None and record['model'] != expected_model:
                 raise calls.Failed('model_mismatch', stop=True)

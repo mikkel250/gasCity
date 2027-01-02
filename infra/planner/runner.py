@@ -41,7 +41,8 @@ HAIKU_MODEL = 'claude-haiku-5-5'
 HAIKU_PROFILE = 'haiku-pilot-v1'
 CLAUDE = '/opt/claude/claude'
 CLAUDE_LOGIN = 'CLAUDE_CODE_OAUTH_TOKEN'
-# Both planners must read the code they plan for. The reviewer gets everything in its packet, so it has no tools.
+# The Cursor and Claude planners read the checkout themselves. The Codex planner has no tools and gets the files in its
+# prompt (with_code). The reviewer gets everything in its packet, so it has no tools either.
 READ_TOOLS = ('Read', 'Grep', 'Glob')
 # The image sets low for its workers. Planning and review get more; the variable outranks any flag.
 CLAUDE_EFFORT = ('--env', 'CLAUDE_CODE_EFFORT_LEVEL=high')
@@ -701,10 +702,10 @@ def read_codex_stream(data):
         if session['type'] != 'gascity.session':
             raise ValueError
         contexts = session['contexts']
-        if contexts != [[CODEX_MODEL, 'high']]:
-            seen['failure'] = 'model_mismatch'
-        else:
+        if contexts == [[CODEX_MODEL, 'high']]:
             seen['models'] = [CODEX_MODEL]
+        elif contexts:
+            seen['failure'] = 'model_mismatch'
         seen['error'] = session['codex_error_info']
         seen['completed'] = session['completed'] is True
         failed = False
@@ -718,6 +719,9 @@ def read_codex_stream(data):
             kind = event['type']
             if kind in ('turn.completed', 'turn.failed'):
                 seen['result'] = event
+                # Without a turn on record no model was asked. An answer without one came over an unverified route.
+                if kind == 'turn.completed' and not contexts:
+                    seen['failure'] = seen['failure'] or 'model_mismatch'
             elif kind in ('item.started', 'item.completed', 'item.updated'):
                 item = event['item']
                 if item['type'] == 'error':
