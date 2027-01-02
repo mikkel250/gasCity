@@ -77,6 +77,8 @@ class Run:
         self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
                             outcome='running', reason=None, hashes={}, profile=self.profile, requested_model=self.model,
                             model_reason='only approved profile with quota')
+        if name == 'merge':
+            self.current['merge_requested'] = False
         self.out = self.path / self.current['directory']
         self.data.pop('summary', None)
         self.tries.append(self.current)
@@ -111,7 +113,7 @@ class Run:
                        total_seconds=round(elapsed.total_seconds(), 2))
         if last['step'] in ('merge', 'sync-fork'):
             summary.update(candidate=latest['publish']['head'], url=latest['publish']['url'])
-            if latest['merge']['outcome'] == 'pass':
+            if 'merge_commit' in latest['merge']:
                 summary['merge_commit'] = latest['merge']['merge_commit']
         if outcome == 'ready to publish':
             summary['command'] = f'infra/operator/factory-run resume {self.path.name} --publish'
@@ -124,6 +126,8 @@ class Run:
     def stopped(self, record, reason):
         print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
         self.summary('needs_person' if reason.startswith('needs_person') else record['outcome'], reason)
+        if record['step'] == 'merge':
+            return 1
         retry = record['outcome'] == 'no_result' and not reason.startswith('needs_person')
         if retry and record.get('waiting_for'):
             print('Leaving the factory running; resume to wait again.', file=sys.stderr)
@@ -137,10 +141,12 @@ class Run:
         last = self.tries[-1]
         if last['outcome'] == 'fail':
             return self.stopped(last, last['reason'])
-        if last['outcome'] == 'paused' or (last['step'] in ('collect', 'fix-collect') and last['outcome'] == 'pass'):
-            batch.down(last.get('project'))  # Cleanup itself may have been interrupted.
         if last['outcome'] == 'running':
             self.finish(last, 'no_result', 'interrupted')
+        if last['step'] == 'merge':
+            return  # Read back a possible merge even after both requests were spent.
+        if last['outcome'] == 'paused' or (last['step'] in ('collect', 'fix-collect') and last['outcome'] == 'pass'):
+            batch.down(last.get('project'))  # Cleanup itself may have been interrupted.
         if last['outcome'] == 'no_result':
             if last['step'] in ('review', 'recheck') and 'outcome.json' in last['hashes']:
                 try:
@@ -152,7 +158,7 @@ class Run:
                 except batch.Stop as exc:
                     self.finish(last, 'fail', str(exc))
                     return self.stopped(last, str(exc))
-            if last['step'] not in ('merge', 'sync-fork'):
+            if last['step'] != 'sync-fork':
                 batch.contain(last)
             if sum(t['step'] == last['step'] and t['outcome'] != 'paused' for t in self.tries) >= 2:
                 return self.stopped(last, 'needs_person: ' + last['reason'])
@@ -185,7 +191,8 @@ class Run:
             prior = [t for t in self.tries if t['step'] == name]
             if prior and prior[-1]['outcome'] == 'pass':
                 continue
-            spent = sum(t['outcome'] != 'paused' for t in prior)
+            # Merge enforces its own budget immediately before each PUT.
+            spent = 0 if name == 'merge' else sum(t['outcome'] != 'paused' for t in prior)
             if spent >= 2:
                 return self.stopped(prior[-1], 'needs_person: ' + prior[-1]['reason'])
             self.attempt(name, len(prior) + 1, work)
@@ -330,11 +337,26 @@ def merge(run):
     if (published['outcome'] != 'pass' or receipt.get('candidate') != published['head']
             or receipt.get('url') != published['url']):
         raise batch.Stop('pr_mismatch')
+
+    def before_request():
+        # A merge interrupted before request tracking existed may have sent a PUT.
+        if sum(t['step'] == 'merge' and t.get('merge_requested', True) for t in run.tries) >= 2:
+            raise batch.NoResult('needs_person: merge request limit reached')
+        # Save before sending: the process may die without receiving a reply.
+        run.current['merge_requested'] = True
+        run.save()
+
     try:
         recover = any(t['step'] == 'merge' and t['outcome'] == 'no_result' for t in run.tries)
-        run.current['merge_commit'] = stockroom.merge(run.merge_target, receipt, recover=recover)
+        run.current['merge_commit'] = stockroom.merge(run.merge_target, receipt, recover=recover,
+                                                      before_request=before_request)
+    except stockroom.MergedUnverified as exc:
+        run.current.update(merge_commit=exc.commit, url=published['url'])
+        raise batch.Stop(exc.reason) from None
     except stockroom.Refused as exc:
-        if exc.reason == 'transport_error':
+        if exc.reason == 'checks_pending':
+            raise batch.Pause(exc.reason) from None
+        if exc.reason in ('transport_error', 'credential_error'):
             raise batch.NoResult(exc.reason) from None
         raise batch.Stop(exc.reason) from None
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError,

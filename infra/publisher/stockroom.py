@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 sys.dont_write_bytecode = True
@@ -221,24 +222,66 @@ def check(args, target, root, result):
 
 
 def verify_checks(token, repository, sha):
+    """Return False for unfinished checks only; refuse failures and incomplete lists."""
     path = f'/repos/{repository}/commits/{sha}'
     checks = pub.api(token, path + '/check-runs?filter=all&per_page=100')
     status = pub.api(token, path + '/status?per_page=100')
-    # Refuse truncated lists. GitHub reports pending even for a commit with no statuses.
     try:
         runs, statuses = checks['check_runs'], status['statuses']
         if (not isinstance(runs, list) or type(checks['total_count']) is not int or checks['total_count'] != len(runs)
-                or any(r['head_sha'] != sha or r['status'] != 'completed' or r['conclusion'] != 'success' for r in runs)
                 or not isinstance(statuses, list) or type(status['total_count']) is not int
                 or status['total_count'] != len(statuses) or status['sha'] != sha
-                or status['state'] != ('success' if statuses else 'pending')
-                or any(s['state'] != 'success' for s in statuses)):
+                or any(s['state'] not in ('success', 'pending') for s in statuses)):
             raise Refused('checks_not_passed')
+        pending = any(s['state'] == 'pending' for s in statuses)
+        # GitHub reports pending even for a commit with no statuses.
+        if status['state'] != ('pending' if pending or not statuses else 'success'):
+            raise Refused('checks_not_passed')
+        for run in runs:
+            if run['head_sha'] != sha:
+                raise Refused('checks_not_passed')
+            if run['status'] in ('queued', 'in_progress', 'waiting', 'requested', 'pending'):
+                pending = True
+                continue
+            skipped_review = run['conclusion'] == 'skipped' and run['app']['slug'] == 'coderabbitai'
+            if run['status'] != 'completed' or (run['conclusion'] != 'success' and not skipped_review):
+                raise Refused('checks_not_passed')
+        return not pending
     except (TypeError, KeyError):
         raise Refused('checks_not_passed') from None
 
 
-def merge(target, receipt, *, recover=False):
+class MergedUnverified(Refused):
+    def __init__(self, commit):
+        super().__init__('merged_unverified')
+        self.commit = commit
+
+
+def main_tip(token, upstream, *, containing=None):
+    ref = pub.api(token, f'/repos/{upstream}/git/ref/heads/main')
+    if (not ref or ref['ref'] != 'refs/heads/main' or ref['object']['type'] != 'commit'
+            or not pub.SHA.fullmatch(ref['object']['sha'])):
+        raise Refused('transport_error')
+    tip = ref['object']['sha']
+    if containing is not None and tip != containing:
+        # Compare the exact tip we'll sync, not a moving branch name.
+        comparison = pub.api(token, f'/repos/{upstream}/compare/{containing}...{tip}')
+        if not comparison or comparison['status'] not in ('identical', 'ahead'):
+            raise Refused('transport_error')
+    return tip
+
+
+def matches_merge(token, upstream, commit, receipt):
+    if not pub.SHA.fullmatch(commit or ''):
+        raise Refused('transport_error')
+    actual = pub.api(token, f'/repos/{upstream}/git/commits/{commit}')
+    if not actual:
+        raise Refused('transport_error')
+    return (actual['sha'] == commit and actual['tree']['sha'] == receipt['tree']
+            and [parent['sha'] for parent in actual['parents']] == [receipt['base'], receipt['candidate']])
+
+
+def merge(target, receipt, *, recover=False, before_request=None, clock=time):
     """Merge the published head once, or verify the result of an interrupted request."""
     target = merge_target(target.base, target.upstream)
     upstream, base = target.upstream, target.base
@@ -253,43 +296,47 @@ def merge(target, receipt, *, recover=False):
     if pub.api(token, '/user')['login'] != 'mikkel250':
         raise Refused('wrong_actor')
     path = f'/repos/{upstream}/pulls/{number}'
-    pr = pub.api(token, path)
-    if not pr:
-        raise Refused('pr_mismatch')
-    head, dest = pr['head'], pr['base']
-    if (type(pr['number']) is not int or pr['number'] != number or dest['ref'] != 'main'
-            or dest['repo']['id'] != target.upstream_id or dest['repo']['full_name'] != upstream
-            or head['repo']['id'] != target.fork_id or head['repo']['full_name'] != target.fork
-            or head['sha'] != sha or head['ref'] != receipt['branch']):
-        raise Refused('pr_mismatch')
-    if recover and pr['merged'] is True and pr['state'] == 'closed':
-        commit = pr['merge_commit_sha']
-    else:
+    deadline = clock.monotonic() + 600
+    while True:
+        pr = pub.api(token, path)
+        if not pr:
+            raise Refused('pr_mismatch')
+        head, dest = pr['head'], pr['base']
+        if (type(pr['number']) is not int or pr['number'] != number or dest['ref'] != 'main'
+                or dest['repo']['id'] != target.upstream_id or dest['repo']['full_name'] != upstream
+                or head['repo']['id'] != target.fork_id or head['repo']['full_name'] != target.fork
+                or head['sha'] != sha or head['ref'] != receipt['branch']):
+            raise Refused('pr_mismatch')
+        if recover and pr['merged'] is True and pr['state'] == 'closed':
+            commit = pr['merge_commit_sha']
+            break
         if (pr['merged'] is not False or pr['state'] != 'open' or pr['draft'] is not False
                 or pr['auto_merge'] is not None or pr['maintainer_can_modify'] is not False):
             raise Refused('pr_mismatch')
-        if dest['sha'] != base:
+        upstream_ready = verify_checks(token, upstream, sha)
+        fork_ready = verify_checks(token, target.fork, sha)
+        if not upstream_ready or not fork_ready:
+            remaining = deadline - clock.monotonic()
+            if remaining <= 0:
+                raise Refused('checks_pending')
+            clock.sleep(min(15, remaining))
+            continue
+        tip = main_tip(token, upstream)
+        if dest['sha'] != base or tip != base:
+            # After an interrupted PUT the ref can be visible before the PR closes.
+            if recover and tip != base and matches_merge(token, upstream, tip, receipt):
+                raise Refused('transport_error')
             raise Refused('base_drift')
-        verify_checks(token, upstream, sha)
-        verify_checks(token, target.fork, sha)
-        pub.verify_ref(token, upstream, 'main', base)
+        if before_request:
+            before_request()
         result = pub.api(token, path + '/merge', dict(sha=sha, merge_method='merge'), method='PUT')
         if result['merged'] is not True:
             raise Refused('merge_refused')
         commit = result['sha']
-    if not pub.SHA.fullmatch(commit or ''):
-        raise Refused('merge_mismatch')
-    actual = pub.api(token, f'/repos/{upstream}/git/commits/{commit}')
-    if not actual:
-        raise Refused('transport_error')
-    if (actual['sha'] != commit or actual['tree']['sha'] != receipt['tree']
-            or [parent['sha'] for parent in actual['parents']] != [base, sha]):
-        raise Refused('merge_mismatch')
-    try:
-        pub.verify_ref(token, upstream, 'main', commit)
-    except Refused:
-        # The PR is merged, but GitHub can briefly show the old main. Resume checks again.
-        raise Refused('transport_error') from None
+        break
+    if not matches_merge(token, upstream, commit, receipt):
+        raise MergedUnverified(commit)
+    main_tip(token, upstream, containing=commit)
     return commit
 
 
@@ -301,11 +348,11 @@ def sync_fork(target, commit):
     if (not fork or fork['id'] != target.fork_id or fork['full_name'] != target.fork
             or fork['parent']['id'] != target.upstream_id):
         raise Refused('wrong_repository')
-    pub.verify_ref(token, target.upstream, 'main', commit)
+    tip = main_tip(token, target.upstream, containing=commit)
     ref = pub.api(token, f'/repos/{target.fork}/git/ref/heads/main')
-    if ref['object']['sha'] != commit:
-        pub.api(token, f'/repos/{target.fork}/git/refs/heads/main', dict(sha=commit, force=False), method='PATCH')
-    pub.verify_ref(token, target.fork, 'main', commit)
+    if ref['object']['sha'] != tip:
+        pub.api(token, f'/repos/{target.fork}/git/refs/heads/main', dict(sha=tip, force=False), method='PATCH')
+    pub.verify_ref(token, target.fork, 'main', tip)
 
 
 def run(argv):

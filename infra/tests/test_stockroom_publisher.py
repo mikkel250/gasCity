@@ -401,7 +401,8 @@ class StockroomTests(catalog.Fixture):
     def test_merge_requires_complete_successful_checks_and_statuses(self):
         self.open_pr()
         success = dict(head_sha=self.head, status='completed', conclusion='success')
-        for change in (dict(head_sha=self.base), dict(conclusion='failure'), dict(conclusion='neutral'),
+        for change in (dict(head_sha=self.base), dict(status='unknown'), dict(conclusion='failure'),
+                       dict(conclusion='neutral'), dict(conclusion='cancelled'), dict(conclusion='timed_out'),
                        dict(conclusion='skipped'), dict(conclusion='skipped', app=dict(slug='other')),
                        dict(conclusion='failure', app=dict(slug='coderabbitai'))):
             with self.subTest(change=change), mock.patch.dict(self.checks, total_count=1, check_runs=[success | change]):
@@ -421,13 +422,14 @@ class StockroomTests(catalog.Fixture):
 
     def test_merge_waits_only_for_unfinished_checks_and_statuses(self):
         self.open_pr()
-        for state in ('queued', 'in_progress', 'pending', 'waiting', 'requested'):
-            check = dict(head_sha=self.head, status=state, conclusion=None)
+        for state, conclusion in (('queued', None), ('in_progress', 'success'), ('pending', None),
+                                  ('waiting', None), ('requested', None), ('in_progress', 'skipped')):
+            check = dict(head_sha=self.head, status=state, conclusion=conclusion, app=dict(slug='coderabbitai'))
             clock = mock.Mock()
-            clock.monotonic.side_effect = [0, 0, 600]
-            with self.subTest(state=state), mock.patch.dict(self.checks, total_count=1, check_runs=[check]):
+            clock.monotonic.side_effect = [0, 0, 599, 600]
+            with self.subTest(check=check), mock.patch.dict(self.checks, total_count=1, check_runs=[check]):
                 self.merge_refused('checks_pending', clock=clock)
-                clock.sleep.assert_called_once_with(15)
+                self.assertEqual(clock.sleep.call_args_list, [mock.call(15), mock.call(1)])
         self.fork_status.update(total_count=1, state='pending', statuses=[dict(state='pending')])
         self.assertFalse(self.writes)
         clock = mock.Mock()
@@ -449,6 +451,9 @@ class StockroomTests(catalog.Fixture):
             self.merge_refused('base_drift', recover=True)
         self.assertFalse(self.writes)
         self.upstream = self.base
+        deny = mock.Mock(side_effect=pub.Refused('limit'))
+        self.merge_refused('limit', recover=True, before_request=deny)
+        self.assertFalse(self.writes)
         self.assertEqual(stockroom.merge(self.target, self.receipt, recover=True), self.merged)
         self.assertEqual(self.writes, ['PUT'])
 
@@ -466,7 +471,8 @@ class StockroomTests(catalog.Fixture):
         self.open_pr()
         self.lose_response = True
         self.merge_refused('transport_error')
-        self.assertEqual(stockroom.merge(self.target, self.receipt, recover=True), self.merged)
+        deny = mock.Mock(side_effect=AssertionError('recovery must be read-only'))
+        self.assertEqual(stockroom.merge(self.target, self.receipt, recover=True, before_request=deny), self.merged)
         for change in (dict(sha=self.base), dict(tree=dict(sha=self.head)), dict(parents=[dict(sha=self.base)]),
                        dict(parents=[dict(sha=self.tree), dict(sha=self.head)]),
                        dict(parents=[dict(sha=self.base), dict(sha=self.tree)])):
