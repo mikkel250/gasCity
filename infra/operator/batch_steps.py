@@ -99,7 +99,7 @@ def seed(run):
     spec = (run.path / 'spec.md').read_bytes()
     if runner.sha256(spec) != run.data['spec_sha256']:
         raise Stop('changed spec.md')
-    repo, base = Path(run.data['repo']), run.data['base']
+    repo, base = run.repo, run.data['base']
     try:
         with tempfile.TemporaryDirectory() as work:
             checkout = Path(work) / 'checkout'

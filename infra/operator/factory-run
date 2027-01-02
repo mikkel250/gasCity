@@ -55,6 +55,12 @@ class Run:
                 raise batch.Stop(str(exc)) from None
         self.seed, self.plan, self.collect = ('lineage',) * 3 if data.get('candidate') else ('seed', 'plan', 'collect')
 
+    @property
+    def repo(self):
+        if self.data.get('parent'):
+            return self.path / self.latest('fetch-base')['directory'] / 'base.git'
+        return Path(self.data['repo'])
+
     def save(self):
         queue.save(self.path / 'run.json', self.data)
 
@@ -387,7 +393,7 @@ def review_result(record, result):
 def publish(run):
     fixed = run.latest('review')['result'] == 'fix_needed'
     send = run.data['publish']
-    args = ['--publish' if send else '--check-only', '--repo', run.data['repo'], '--base', run.data['base'],
+    args = ['--publish' if send else '--check-only', '--repo', str(run.repo), '--base', run.data['base'],
             '--target', run.data['target'], '--review', str(run.file('recheck' if fixed else 'review', 'outcome.json'))]
     prefixes = ('', 'fix-') if fixed else ('',)
     for prefix in prefixes:

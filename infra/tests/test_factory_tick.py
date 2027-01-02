@@ -106,12 +106,14 @@ class TickTests(unittest.TestCase):
 
     def test_kills_adding_registering_publishing_merging_and_advancing(self):
         self.fake_remote()
+        self.invoke(*self.first, mode='kill-before-queued', status=-signal.SIGKILL)
+        self.assertFalse((self.root / 'queue.json').exists())
         self.invoke(*self.first, mode='kill-queued', status=-signal.SIGKILL)
         self.invoke(*self.first)  # Lost acknowledgement of the append.
         self.invoke(*self.second)
         self.assertEqual(len(self.queue()), 2)
         first_id = self.queue()[0]['id']
-        for step in ('registered', 'publish', 'merge', 'completed'):
+        for step in ('before-registered', 'registered', 'publish', 'merge', 'sync-fork', 'completed'):
             self.invoke('tick', mode='kill-' + step, status=-signal.SIGKILL)
             self.assertEqual(first_id, self.queue()[0]['id'])
         self.assertEqual(self.events().count('create '), 1)
@@ -123,21 +125,33 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.run_state(1)['base'], self.commit)
         self.assertEqual(self.run_state(1)['summary']['outcome'], 'ready to publish')
         self.assertEqual(self.events().count('fetch ' + self.commit), 2)
-        self.assertEqual(self.git('rev-parse', '--verify', self.commit + '^{commit}'), self.commit)
+        repo = self.root / self.queue()[1]['id'] / 'fetch-base.2/base.git'
+        self.assertEqual(self.git('-C', str(repo), 'rev-parse', '--verify', self.commit + '^{commit}'), self.commit)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.new[-1])
         self.assertEqual(self.events().count('registered '), 2)
         self.assertEqual(self.events().count('seed '), 2)
 
-    def fake_remote(self):
+    def fake_remote(self, *, wrong_parents=False):
         self.env.update(GIT_AUTHOR_NAME='Tester', GIT_AUTHOR_EMAIL='t@example.invalid',
                         GIT_COMMITTER_NAME='Tester', GIT_COMMITTER_EMAIL='t@example.invalid')
         self.git('clone', '--quiet', '--bare', '.', 'upstream.git')
         tree = self.git('rev-parse', 'HEAD^{tree}')
         head = self.git('--git-dir=upstream.git', 'commit-tree', tree, '-p', self.new[-1], '-m', 'candidate')
-        self.commit = self.git('--git-dir=upstream.git', 'commit-tree', tree, '-p', self.new[-1], '-p', head, '-m', 'merge')
+        first, second = (head, self.new[-1]) if wrong_parents else (self.new[-1], head)
+        self.commit = self.git('--git-dir=upstream.git', 'commit-tree', tree, '-p', first, '-p', second, '-m', 'merge')
         self.git('--git-dir=upstream.git', 'update-ref', 'refs/heads/main', self.commit)
         self.env['FAKE_MERGE'] = ' '.join((self.commit, head, tree))
 
     def test_wrong_local_parents_stop_before_second_seed(self):
+        self.fake_remote(wrong_parents=True)
+        self.invoke(*self.first)
+        self.invoke(*self.second)
+        self.invoke('tick')
+        self.assertIn('local merge does not match', self.invoke('tick', status=1))
+        self.assertEqual(self.events().count('fetch ' + self.commit), 1)
+        self.assertEqual(self.events().count('seed '), 1)
+
+    def test_inconsistent_previous_receipt_stops_before_fetch(self):
         self.fake_remote()
         self.invoke(*self.first)
         self.invoke(*self.second)
@@ -146,8 +160,18 @@ class TickTests(unittest.TestCase):
         data = self.run_state()
         data['base'] = 'a' * 40
         path.write_text(json.dumps(data))
-        self.invoke('tick', status=1)
+        self.assertIn('invalid previous merge', self.invoke('tick', status=1))
+        self.assertNotIn('fetch ' + self.commit, self.events())
         self.assertEqual(self.events().count('seed '), 1)
+
+    def test_corrupt_run_cannot_restart_a_completed_item(self):
+        self.invoke(*self.first)
+        self.invoke('tick')
+        path = self.root / self.queue()[0]['id'] / 'run.json'
+        path.write_text('null')
+        self.assertIn('unreadable', self.invoke('tick', status=1))
+        self.assertEqual(self.events().count('registered '), 1)
+        self.assertEqual(self.events().count('create '), 1)
 
     def test_manual_pause_due_after_reboot_and_overage_on_wake(self):
         self.env['TEST_HAIKU'] = '1'

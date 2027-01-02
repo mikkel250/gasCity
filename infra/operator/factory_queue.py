@@ -27,7 +27,10 @@ def save(path, data):
 
 def read(path, default=None):
     try:
-        return json.loads(path.read_bytes(), object_pairs_hook=batch.preflight.unique_json_object)
+        value = json.loads(path.read_bytes(), object_pairs_hook=batch.preflight.unique_json_object)
+        if value is None:  # Only an absent run.json can mean unstarted.
+            raise ValueError
+        return value
     except FileNotFoundError:
         return default
     except (ValueError, RecursionError):
@@ -91,15 +94,19 @@ def start(root, item, previous):
         merge = previous.latest('merge')
         commit = merge['merge_commit']
         receipt = batch.parse(previous.file('publish', 'publisher.json').read_bytes(), 'invalid previous receipt')
-        if (previous.data['summary'].get('merge_commit') != commit or merge['outcome'] != 'pass'
+        summary = previous.data['summary']
+        if (summary.get('outcome') != 'merged' or summary.get('merge_commit') != commit or merge['outcome'] != 'pass'
                 or previous.latest('sync-fork')['outcome'] != 'pass' or receipt.get('base') != previous.data['base']
+                or receipt.get('candidate') != summary.get('candidate') or receipt.get('upstream') != data['target']
                 or previous.data['target'] != data['target'] or previous.data['repo'] != data['repo']
                 or not batch.runner.COMMIT.fullmatch(commit)):
             raise batch.Stop('invalid previous merge')
         data.update(base=commit, parent=dict(run=previous.path.name, base=receipt['base'], head=receipt['candidate'],
                                             tree=receipt['tree']))
     path = root / item['id']
-    path.mkdir(exist_ok=True)  # A crash may have left only the copy, before the first run.json.
+    path.mkdir(exist_ok=True)  # Only the copy and a temporary journal can predate registration.
+    if any(entry.name not in ('spec.md', 'run.tmp') for entry in path.iterdir()):
+        raise batch.Stop('missing queue run record; check ' + str(path))
     (path / 'spec.md').write_bytes(spec)
     save(path / 'run.json', data)
     return data
@@ -107,12 +114,15 @@ def start(root, item, previous):
 
 def fetch_base(run):
     """Fetch only the approved public upstream SHA. Never pull, run a hook or move the owner's checkout."""
-    parent, repo, commit = run.data['parent'], run.data['repo'], run.data['base']
+    parent, commit = run.data['parent'], run.data['base']
     try:
         upstream = stockroom.merge_target(commit, run.data['target']).upstream
+        # Local repo configuration can redirect URLs or invoke credential helpers. Fetch into a clean repo.
+        repo = run.out / 'base.git'
+        repo.mkdir()
+        stockroom.pub.git(repo, 'init', '--bare', '--template=', '--object-format=sha1', '-q')
         env = dict(stockroom.pub.git_env(run.out), GIT_ALLOW_PROTOCOL='https')
-        result = subprocess.run(['git', '--no-replace-objects', '-C', repo, '-c', 'core.hooksPath=/dev/null',
-                                 'fetch', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules',
+        result = subprocess.run(['git', '-C', repo, 'fetch', '--no-tags', '--no-recurse-submodules',
                                  f'https://github.com/{upstream}.git', commit], env=env,
                                 capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
         if result.returncode:

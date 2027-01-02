@@ -56,8 +56,12 @@ def fake_command():
     replace = os.replace
 
     def journal(src, dest, *args, **kwargs):
-        replace(src, dest, *args, **kwargs)
         path = Path(dest)
+        if path.name == 'queue.json' and mode == 'kill-before-queued':
+            event('before-queued')
+        if path.name == 'run.json' and mode == 'kill-before-registered' and not path.exists():
+            event('before-registered')
+        replace(src, dest, *args, **kwargs)
         if path.name == 'queue.json':
             event('queued')
         if path.name == 'run.json':
@@ -145,7 +149,12 @@ def fake_command():
     def publisher(argv):
         def arg(name):
             return argv[argv.index('--' + name) + 1]
-        assert arg('repo') == str(home) and arg('base') == (home / 'base').read_text()
+        assert arg('base') == (home / 'base').read_text()
+        if arg('base') == merged_sha:
+            repo = Path(arg('repo'))
+            assert repo.name == 'base.git' and repo.parent.name.startswith('fetch-base.')
+        else:
+            assert arg('repo') == str(home)
         assert arg('target') == 'mikkel250/gascity-stockroom-pilot'
         receipt = json.loads(Path(arg('review')).read_bytes())
         fixed = receipt['outcome'] == 'fixed'
