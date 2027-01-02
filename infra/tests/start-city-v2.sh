@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# How the batch image's start script seeds Cursor hooks and records the pilot rig. No model:
+# How the batch image's start script seeds worker hooks and records the pilot rig. No model:
 #   infra/tests/start-city-v2.sh IMAGE
 # The pilot must be seeded with its .gitignore, and .beads/config.yaml must be committed and stay
 # trackable, or the start is refused. Gas City is a stand-in that registers the rig and exits;
@@ -15,7 +15,7 @@ if [[ ${1:-} != --inside ]]; then
             --mount "type=bind,source=$(cd "$(dirname "$0")" && pwd)/$(basename "$0"),target=/test.sh,readonly" \
             --entrypoint bash "$1" /test.sh --inside "$rig"
     done
-    echo 'PASS start-city.sh seeds and preserves Cursor hooks and keeps .beads/config.yaml trackable'
+    echo 'PASS start-city.sh seeds and preserves worker hooks and keeps .beads/config.yaml trackable'
     exit
 fi
 
@@ -45,11 +45,11 @@ case "$*" in
 esac
 EOF
 chmod +x "$scratch/bin/gc" "$scratch/bin/curl"
-hooks_seed=/opt/factory/gc-cursor-hooks.json
-author=/factory/pilot-seats/test-author/.cursor/hooks.json
-implementer=/factory/pilot-seats/implementer/.cursor/hooks.json
 provider=$(jq -er .provider.name /opt/factory/profiles/active.json)
-if [[ $provider == cursor && $RIG == ignored ]]; then
+hooks_seed=/opt/factory/gc-$provider-hooks.json
+author=/factory/pilot-seats/test-author/.$provider/hooks.json
+implementer=/factory/pilot-seats/implementer/.$provider/hooks.json
+if [[ $provider != claude && $RIG == ignored ]]; then
     # An existing volume's hook file must not be overwritten on startup.
     test -s "$hooks_seed"
     { cat "$hooks_seed"; printf '\n'; } > "$scratch/existing-hooks.json"
@@ -66,13 +66,16 @@ if [[ $RIG == blocked ]]; then
     exit
 fi
 [[ $status == 0 ]] || fail "start-city.sh exited $status"
-if [[ $provider == cursor ]]; then
+if [[ $provider == codex ]]; then
+    cmp /opt/factory/gc-codex-config.toml "$HOME/.codex/config.toml" || fail 'missing Codex hook trust'
+fi
+if [[ $provider != claude ]]; then
     cmp "$hooks_seed" "$implementer" || fail 'implementer hooks were not seeded'
     expected=$hooks_seed
     [[ $RIG != ignored ]] || expected=$scratch/existing-hooks.json
     cmp "$expected" "$author" || fail 'test author hooks were not seeded or preserved'
 else
-    [[ ! -e $author && ! -e $implementer ]] || fail 'Cursor hooks were seeded for Claude'
+    [[ ! -e /factory/pilot-seats/test-author/.cursor/hooks.json && ! -e /factory/pilot-seats/implementer/.cursor/hooks.json ]] || fail 'worker hooks were seeded for Claude'
 fi
 [[ ! -e /factory/.pilot-bootstrap-pending ]] || fail 'the registration was left pending'
 cd "$pilot"

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -203,6 +204,188 @@ def create_options(name, network):
             '--entrypoint', '/opt/cursor-agent/cursor-agent']
 
 
+
+def codex_fixture(case='ok'):
+    return json.loads((ROOT / f'infra/tests/codex/probe-{case}.json').read_bytes())
+
+
+def codex_stream(case='ok', text='OK', change=None):
+    fixture = codex_fixture(case)
+    events, session = fixture['events'], fixture['exec_session']
+    if change:
+        change(events, session)
+    for event in events:
+        if event.get('item', {}).get('phase') == 'final_answer':
+            event['item']['text'] = text
+    return b''.join(json.dumps(row).encode() + b'\n' for row in [runner.codex_exec.summary(session), *events])
+
+
+class CodexCallTests(unittest.TestCase):
+    def judge(self, data, status=0):
+        return runner.judge_call(runner.read_codex_stream(data), status, runner.CODEX_MODEL)
+
+    def test_worker_and_planner_share_the_luna_slug_and_restrictions(self):
+        profile = json.loads(profile_text('codex-pilot-v1'))
+        template = ROOT / 'infra/pilot-profile/v2/codex'
+        provider = tomllib.loads((template / 'city.toml').read_text())['providers']['codex']
+        self.assertEqual(provider['option_defaults'], {'model': runner.CODEX_MODEL, 'effort': 'medium'})
+        self.assertEqual(profile['planner']['model'], runner.CODEX_MODEL)
+        for name, role in profile['roles'].items():
+            agent = tomllib.loads((template / f'agents/{name}/agent.toml').read_text())
+            self.assertEqual((role['model'], agent['option_defaults']['model']), (runner.CODEX_MODEL,) * 2)
+        args = runner.cli_arguments(runner.CODEX_MODEL)
+        for arg in provider['args'][provider['args'].index('--strict-config'):]:
+            self.assertIn(arg.replace('/model.json', '/planner.json'), args)
+        self.assertEqual(runner.provider(runner.LUNA_MODEL), 'cursor')
+        self.assertEqual(runner.provider(runner.CODEX_MODEL), 'codex')
+        self.assertEqual(runner.provider(runner.HAIKU_MODEL), 'claude')
+
+    def test_pinned_cli_rollouts_and_events(self):
+        self.assertEqual(self.judge(codex_stream()), 'OK')
+        for case, reason in [('limit', 'quota'), ('auth', 'auth'), ('reroute', 'model_rerouted')]:
+            with self.subTest(case=case), self.assertRaisesRegex(runner.Refused, '^' + reason + ':'):
+                self.judge(codex_stream(case), codex_fixture(case)['status'])
+        for case in ('ok', 'limit', 'auth', 'reroute'):
+            fixture = codex_fixture(case)
+            worker = runner.codex_exec.summary(fixture['tui_session'])
+            self.assertEqual(worker['contexts'], [[runner.CODEX_MODEL, 'medium']])
+            self.assertEqual(worker['codex_error_info'], {'limit': 'usage_limit_exceeded', 'auth': 'unauthorized'}.get(case))
+
+    def test_only_a_structured_failed_call_confirms_a_limit(self):
+        for status, change in [(0, None), (1, lambda e, s: s[-1]['payload']['error'].pop('codex_error_info')),
+                               (1, lambda e, s: e.pop()), (1, lambda e, s: s[-1]['payload']['error'].update(
+                                   codex_error_info='rate_limit_reached'))]:
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(codex_stream('limit', change=change), status)
+
+    def test_rejects_an_incomplete_or_extra_turn_or_tool_or_changed_request(self):
+        for change in (lambda e, s: e.pop(), lambda e, s: e.pop(-2), lambda e, s: e.append(e[-1]),
+                       lambda e, s: e.insert(-1, {'type': 'error', 'message': 'failed to complete'}),
+                       lambda e, s: e.append({'type': 'error'}), lambda e, s: e[-2]['item'].update(phase='commentary'),
+                       lambda e, s: e[-2]['item'].update(text=None, phase=None), lambda e, s: e.insert(-1, e[-2])):
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(codex_stream(change=change))
+        for data, status in ((codex_stream()[:-1], 0), (codex_stream() + b'{', 0), (codex_stream(), 1), (b'', 1)):
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(data, status)
+        for change in (lambda e, s: s.pop(0), lambda e, s: s.insert(0, s[0]),
+                       lambda e, s: s[0]['payload'].update(model='other'), lambda e, s: s[0]['payload'].update(effort='max')):
+            with self.assertRaisesRegex(runner.Refused, '^model_mismatch:'):
+                self.judge(codex_stream(change=change))
+        for item in ('command_execution', 'mcp_tool_call', 'web_search', 'collab_tool_call', 'file_change'):
+            with self.assertRaisesRegex(runner.Refused, '^tool_used:'):
+                self.judge(codex_stream(change=lambda e, s: e.insert(2, {'type': 'item.started', 'item': {'type': item}})))
+
+    def test_login_and_output_are_checked_inside_the_container(self):
+        bridge = runner.codex_exec
+        login = {'auth_mode': 'chatgpt', 'tokens': {'access_token': 'marker-access', 'refresh_token': '',
+                                                    'id_token': 'marker-id'}}
+        with tempfile.TemporaryDirectory() as work:
+            auth = Path(work) / 'auth.json'
+            for bad in ({}, {**login, 'OPENAI_API_KEY': 'key'}, {**login, 'auth_mode': 'apikey'},
+                        {**login, 'tokens': {**login['tokens'], 'refresh_token': 'not-blank'}}):
+                auth.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    bridge.login_tokens(auth)
+            auth.write_text(json.dumps(login))
+            tokens = bridge.login_tokens(auth)
+            self.assertEqual(set(tokens), {b'marker-access', b'marker-id'})
+            for echo in (*tokens, b'eyJheader.eyJbody.signature', b'sk-proj-' + b'x1' * 20,
+                         br'{"text":"marker-\u0069d"}', br'{"text":"marker-\\u0069d"}'):
+                for streams in ((b'output', echo), (echo, b'warning')):
+                    self.assertTrue(bridge.sensitive(streams, tokens))
+
+    def test_tokens_are_told_from_ordinary_words(self):
+        sensitive = runner.codex_exec.sensitive
+        for text in ('internal/task-scheduler-config-v2-2026.go', 'risk-assessment-framework', 'disk-usage-calculation-2',
+                     'risk-classification-rules.md', '#a-stockroom-task-from-its-approval-to-the-oracle-2', 'sk-short-1',
+                     r'C:\task-scheduler-configuration-v2', 'sk-assessment-framework-rules'):
+            for data in (text, json.dumps(text), json.dumps(json.dumps({'text': text}))):
+                self.assertFalse(sensitive((data.encode(),)), data)
+        body = 'Ab3' * 14
+        for token in (f'sk-{body}', f'sk-proj-{body}', f'sk-svcacct-{body}', f'sk-admin-{body}', f'sk-ant-api03-{body}-_AA',
+                      f'sk-unlisted-{body}', '.'.join(('eyJhbGciOiJub25lIn0', 'eyJzdWIiOiIxIn0', 'c2ln'))):
+            for before in ('', ' ', '"', 'key=', '/', '-', '_', '\n', '\t', '\r', '\b', '\f', '\0', '\u2028', '\u00e9'):
+                text = f'answer{before}{token}' if before else token
+                for data in (text, json.dumps(text), json.dumps(json.dumps({'text': text}))):
+                    self.assertTrue(sensitive((data.encode(),)), data)
+
+    def container(self, returncode=0, streams=(b'out', b'err'), error=None):
+        """Run the host's side of one Codex call. Only Docker and the pipes are replaced."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        out, err = work / 'out', work / 'err'
+        child = mock.Mock(returncode=returncode)
+        state = json.dumps(dict(Status='exited', Error='', ExitCode=returncode)).encode()
+        with (mock.patch.object(runner, 'docker', return_value=state),
+              mock.patch.object(runner.subprocess, 'Popen', return_value=child),
+              mock.patch.object(runner.subprocess, 'run', return_value=mock.Mock(returncode=0, stderr=b'')),
+              mock.patch.object(runner.codex_exec, 'capture', side_effect=error, return_value=list(streams))):
+            try:
+                return runner.run_container(['docker', 'create', IMAGE, runner.CODEX_EXEC], 'codex-call', out, err, 5)
+            finally:
+                self.files = [path.read_bytes() for path in (out, err) if path.exists()]
+
+    def test_host_refuses_what_the_container_reports_and_saves_nothing(self):
+        self.assertEqual(self.container(3), 3)
+        self.assertEqual(self.files, [b'out', b'err'])
+        token = b'sk-proj-' + b'Ab3' * 14
+        for reason, options in (('credential_leak', dict(streams=(token, b''))), ('credential_leak', dict(streams=(b'', token))),
+                                ('credential_leak', dict(returncode=72)), ('auth', dict(returncode=70)),
+                                ('output_limit', dict(returncode=71)), ('output_limit', dict(error=OverflowError)),
+                                ('timeout', dict(error=subprocess.TimeoutExpired('codex', 5)))):
+            with self.subTest(reason=reason, options=options):
+                with self.assertRaisesRegex(runner.Refused, f'^{reason}:'):
+                    self.container(**options)
+                self.assertEqual(self.files, [])
+
+    def bridge(self, mode=0o400, **environment):
+        """Run the bridge's main() on a disposable login. Returns its status and the variables the CLI got, if it ran."""
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (home / '.codex').mkdir()
+        login, prompt, seen = home / '.codex/auth.json', home / 'prompt', home / 'seen'
+        login.write_text(json.dumps({'auth_mode': 'chatgpt', 'tokens': {
+            'access_token': 'marker-access', 'refresh_token': '', 'id_token': 'marker-id'}}))
+        login.chmod(mode)
+        prompt.write_bytes(b'')
+        cli = [sys.executable, '-c', 'import json, os, sys; json.dump(sorted(os.environ), open(sys.argv[1], "w"))', str(seen)]
+        with (mock.patch.dict(os.environ, {'HOME': str(home), **environment}),
+              mock.patch.object(sys, 'argv', ['codex_exec.py', '1000', '1000', *cli]),
+              mock.patch.object(runner.codex_exec, 'open', lambda path, kind: prompt.open(kind), create=True),
+              mock.patch.object(sys, 'stdout', io.TextIOWrapper(io.BytesIO())),
+              mock.patch.object(sys, 'stderr', io.TextIOWrapper(io.BytesIO()))):
+            status = runner.codex_exec.main()
+        return status, json.loads(seen.read_text()) if seen.exists() else None
+
+    def test_bridge_refuses_a_writable_login_before_the_cli_starts(self):
+        self.assertEqual(self.bridge(0o400)[0], 0)
+        self.assertEqual(self.bridge(0o600), (runner.codex_exec.AUTH, None))
+
+    def test_bridge_removes_every_variable_that_could_replace_the_login_or_endpoint(self):
+        for name in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_API_KEY', 'CODEX_HOME', 'CHATGPT_BASE_URL'):
+            status, names = self.bridge(**{name: 'planted', 'UNRELATED': 'kept'})
+            self.assertEqual(status, 0)
+            self.assertIn('UNRELATED', names)
+            self.assertNotIn(name, names)
+
+    def test_a_call_that_starts_no_turn_gives_no_result(self):
+        started = codex_stream().split(b'\n')[1:3]
+        nothing = json.dumps(runner.codex_exec.summary([])).encode()
+        for lines in ([nothing], [nothing, *started]):
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(b'\n'.join(lines) + b'\n', 1)
+        # Rejected logins and limits keep their own reasons even when the session record holds no turn.
+        for case, reason in (('auth', 'auth'), ('limit', 'quota')):
+            with self.assertRaisesRegex(runner.Refused, f'^{reason}:'):
+                self.judge(codex_stream(case, change=lambda events, session: session.pop(0)), 1)
+
+    def test_capture_is_bounded_even_for_a_fast_exit(self):
+        for pipe in (1, 2):
+            with subprocess.Popen([sys.executable, '-c', f'import os; os.write({pipe}, b"x" * 1025)'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                with self.assertRaises(OverflowError):
+                    runner.codex_exec.capture(process, (1024, 1024), timeout=10)
+
+
 class PlannerRunnerTests(unittest.TestCase):
     """The runner's own rules, with Docker replaced by canned streams."""
 
@@ -232,7 +415,8 @@ class PlannerRunnerTests(unittest.TestCase):
             staging = Path(next(part for part in command if part.startswith('type=bind,src=')).split('=', 2)[2]
                            .split(',')[0]).parent
             self.staged.append(sorted(path.relative_to(staging).as_posix() for path in staging.rglob('*')))
-            self.modes.append([path.stat().st_mode & 0o777 for path in (staging, staging / 'checkout')])
+            if runner.CODEX_EXEC not in command:
+                self.modes.append([path.stat().st_mode & 0o777 for path in (staging, staging / 'checkout')])
             if effect:
                 effect(staging)
             stdout_path.write_bytes(next(streams))
@@ -246,6 +430,53 @@ class PlannerRunnerTests(unittest.TestCase):
         record = json.loads(stdout.getvalue())
         self.assertEqual(record, json.loads((self.output / 'planner-run.json').read_text(encoding='utf-8')))
         return status, record
+
+    def test_codex_sends_large_code_on_stdin_and_retries_only_plan_errors(self):
+        self.profile = profile_text('codex-pilot-v1')
+        marker = 'code-only-' + 'a' * (140 * 1024)
+        (self.repo / 'readme').write_text(marker)
+        self.head = commit_all(self.repo)
+        prompts = []
+
+        def observe(staging):
+            prompts.append((staging / f'attempt-{len(prompts)+1}.prompt.txt').read_text())
+
+        status, record = self.plan([codex_stream(text='bad JSON'), codex_stream(text=json.dumps(catalog_plan()))],
+                                   effect=observe)
+        self.assertEqual((status, record['outcome'], record['requested_model']), (0, 'ready', 'gpt-6-luna'), record)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn(marker, prompts[0])
+        self.assertIn(runner.RETRY_NOTICE, prompts[1])
+        self.assertEqual(record['tokens']['input_tokens'], 30)
+        self.assertEqual(record['tokens']['reasoning_output_tokens'], 2)
+        self.assertEqual(self.commands[1][-3:], [runner.CODEX, IMAGE, '--version'])
+        for command in self.commands[2:]:
+            self.assertNotIn(marker, ' '.join(command))
+            self.assertEqual([part for part in command if 'type=volume' in part],
+                             ['type=volume,src=test-home,volume-subpath=run/auth.json,dst=/home/factory/.codex/auth.json,readonly,volume-nocopy'])
+            bind, = [part for part in command if 'type=bind' in part]
+            self.assertTrue(bind.endswith(',dst=/planner/prompt.txt,readonly'))
+            self.assertEqual(command[-5:], ['--model', 'gpt-6-luna', '-c', 'model_reasoning_effort=high', '-'])
+            for setting in ('--ignore-user-config', '--ignore-rules', 'features.shell_tool=false', 'features.view_image=false',
+                            'model_catalog_json=/opt/codex/planner.json', 'service_tier=default', 'features.multi_agent_v2=false',
+                            'web_search=disabled', 'forced_login_method=chatgpt', 'cli_auth_credentials_store=file'):
+                self.assertIn(setting, command)
+
+    def test_prompt_limit_depends_on_provider(self):
+        for name, limit in [('composer-pilot-v2', runner.PROMPT_LIMIT), ('codex-pilot-v1', runner.CODEX_PROMPT_LIMIT)]:
+            self.profile = profile_text(name)
+            with mock.patch.object(runner, 'render_prompt', return_value='x' * (limit + 1)):
+                status, record = self.plan([])
+            self.assertEqual((status, record['reason'], record['profile']), (2, 'prompt_too_large', name))
+            self.assertEqual(record['attempts'], [])
+            shutil.rmtree(self.output)
+
+    def test_codex_profile_cannot_plan_on_cursor(self):
+        profile = json.loads(profile_text('codex-pilot-v1'))
+        profile['planner']['provider'] = 'cursor'
+        self.profile = json.dumps(profile).encode()
+        status, record = self.plan([])
+        self.assertEqual((status, record['reason']), (2, 'invalid_profile'))
 
     def test_accepts_the_last_message_and_records_the_call(self):
         status, record = self.plan([stream(json.dumps(catalog_plan()), preamble='I will read main.go first.')])

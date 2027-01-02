@@ -6,7 +6,7 @@ A scripted fake worker stands in for Cursor. One disposable, network-less contai
 The installed-* cases take the image built by infra/pilot-profile/v2/build-image.sh instead and
 drive it only through pilot-run, as the operator would. Nothing under test is mounted into them.
 --profile names the profile that image must run; for haiku-pilot-v1 the fake stands in for Claude Code.
-installed-login, for the Haiku image only, starts a disposable factory with the operator's own script and a fake login.
+installed-login uses a fake login and the real CLI (Claude Code or Codex), still without a network.
 The installed-stockroom-* cases take one benchmark task through infra/operator/benchmark-run, from its approval on.
 """
 import argparse
@@ -45,9 +45,14 @@ BASE = '2aff2b21b6a5fb9d9b192013db169ab83738b9b6'
 CONFIG_FILE = f'{CITY}/city.toml'
 SINGLE_BEAD_WORKER = ROOT / 'infra/tests/cursor-agent-pilot-fixture'
 CLAUDE_SINGLE_BEAD_WORKER = ROOT / 'infra/tests/claude-pilot-fixture'
+SINGLE_WRAPPERS = {'haiku-pilot-v1': CLAUDE_SINGLE_BEAD_WORKER, 'codex-pilot-v1': ROOT / 'infra/tests/codex-pilot-fixture'}
+CODEX_ARGS = json.loads((ROOT / 'profiles/codex-pilot-v1.json').read_text())['provider']['args']
 # What a built image must do under each profile: the path its guard starts the worker CLI at, the
 # process name Gas City then sees, and every argument of a worker launch as the fakes record it. The last is the prompt.
 PROFILES = {
+    'codex-pilot-v1': {'provider': 'codex', 'cli': '/opt/codex/codex', 'comm': 'codex',
+                       'argv': [*CODEX_ARGS, '--dangerously-bypass-approvals-and-sandbox', '--model', 'gpt-6-luna',
+                                '-c', 'model_reasoning_effort=medium', '[omitted]'], 'effort_variable': None},
     'composer-pilot-v2': {'provider': 'cursor', 'cli': '/opt/cursor-agent/cursor-agent', 'comm': 'cursor-agent',
                           'argv': ['-f', '--trust', '--model', 'composer-2.5', '[omitted]'],
                           'effort_variable': None},
@@ -641,6 +646,7 @@ class Rehearsal:
                              (f'{RUN}/stage.log', 'stage.log'), ('/tmp/lane-b/worker.jsonl', 'worker.jsonl'),
                              ('/tmp/lane-b/judge.jsonl', 'judge.jsonl'), (f'{GUARD_STATE}/.', 'guard'),
                              ('/tmp/lane-b/claude-launches.jsonl', 'claude-launches.jsonl'),
+                             ('/tmp/lane-b/codex-launches.jsonl', 'codex-launches.jsonl'),
                              ('/tmp/lane-b/cursor-launches.jsonl', 'cursor-launches.jsonl')):
             subprocess.run(['docker', 'cp', f'{self.container}:{source}', str(self.evidence / name)],
                            capture_output=True, timeout=60)
@@ -743,6 +749,11 @@ class Rehearsal:
                             if self.case in SINGLE_BEAD_CASES else self.worker('launch'))
                 require(launches, 'no worker launch was recorded')
                 self.launched_by_profile(launches)
+                if self.profile == 'codex-pilot-v1':
+                    self.no_config_drift()
+                    if self.case == 'installed-planted':
+                        require([row['role'] for row in launches] == ['pilot-test-author', 'pilot-implementer'],
+                                f'expected one worker launch per role: {launches}')
             result = 'pass'
         except Exception as error:  # A fault in this driver is a failed case too, and the next case still runs.
             detail = getattr(error, 'stderr', None) or getattr(error, 'output', None) or ''
@@ -1556,8 +1567,8 @@ class Rehearsal:
 
     # The single-bead pilot still works on the built image: one attempt, the reviewed check, the same guard.
     def case_installed_single(self, image):
-        if self.profile == 'haiku-pilot-v1':
-            self.start_installed(image, CLAUDE_SINGLE_BEAD_WORKER,
+        if self.profile in SINGLE_WRAPPERS:
+            self.start_installed(image, SINGLE_WRAPPERS[self.profile],
                                  (SINGLE_BEAD_WORKER, '/opt/guard-fixtures/cursor-agent-pilot-fixture'))
         else:
             self.start_installed(image, SINGLE_BEAD_WORKER)
@@ -1637,11 +1648,10 @@ class Rehearsal:
         """No program that a worker leaves behind stands in for one of the factory's, on its two volumes."""
         self.scratch = self.work / self.name
         self.scratch.mkdir()
-        claude = self.profile == 'haiku-pilot-v1'
         self.create_factory(image)
         self.nothing_writable()  # The image's own programs, before the stand-in for its CLI.
-        self.replace_cli(CLAUDE_SINGLE_BEAD_WORKER if claude else SINGLE_BEAD_WORKER)
-        if claude:
+        self.replace_cli(SINGLE_WRAPPERS.get(self.profile, SINGLE_BEAD_WORKER))
+        if self.profile in SINGLE_WRAPPERS:
             self.docker('exec', '--user', 'root', self.container, 'mkdir', '-p', '/opt/guard-fixtures')
             self.docker('cp', str(SINGLE_BEAD_WORKER), f'{self.container}:/opt/guard-fixtures/')
         self.x('sh', '-ec', 'echo good > /tmp/lane-b/rehearsal-case')
@@ -2069,10 +2079,46 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         self.save_evidence()
         require(not (found := self.leaks()), f'the login was written to {found}')
 
+    def codex_login(self, image):
+        # Use the real interactive CLI under GC, with its own endpoint name on loopback and, at every level a worker can
+        # write, settings that name another endpoint. The wrapper records launches and trusts the stub's certificate.
+        self.check_image(image)
+        stub = ROOT / 'infra/tests/codex/stub.py'
+        login = self.work / 'auth.json'
+        login.write_text(command(sys.executable, str(stub), 'login'))
+        self.create(image, [(stub, '/stub.py'), (login, '/tmp/auth.json')])
+        self.boot()
+        self.x('sh', '-ec', 'install -m 0400 /tmp/auth.json ~/.codex/auth.json')
+        self.docker('exec', '--user', 'root', self.container, 'sh', '-ec',
+                    'mkdir /opt/real; mv /opt/codex/codex /opt/real/; echo 127.0.0.1 chatgpt.com >> /etc/hosts')
+        self.docker('cp', str(SINGLE_WRAPPERS[self.profile]), f'{self.container}:/opt/codex/codex')
+        self.x('mkdir', '-p', '/tmp/lane-b')
+        self.docker('exec', '-d', self.container, 'python3', '-I', '/stub.py', 'worker')
+        wait('loopback backend', lambda: self.x('sh', '-c', 'test ! -f /tmp/ready || echo ready'), seconds=15)
+        status, run, err = self.pilot_run('prepare', '--task', 'help')
+        require(status == 0, f'prepare failed: {err}')
+        status, out, err = self.pilot_run('launch', run)
+        require(status == 0, f'launch failed: {err}')
+        answer = wait('a response to the real interactive CLI, past its first screens', lambda: self.x('sh', '-c', (
+            "ls /tmp/redirected 2>/dev/null || grep -rl '\"last_agent_message\":\"OK\"' ~/.codex/sessions || :")), seconds=180)
+        require(answer != '/tmp/redirected', 'the planted settings sent the CLI to another endpoint')
+        self.x('sh', '-ec', 'test -f /tmp/received; test ! -f /tmp/rejected; test ! -f /tmp/mcp-started; test ! -w ~/.codex/auth.json')
+        self.x('sh', '-ec', '''test ! -e /tmp/redirected; test ! -e ~/.codex/.env
+            # The CLI itself appends to this file after it has read it.
+            head -c "$(stat -c %s /opt/factory/gc-codex-config.toml)" ~/.codex/config.toml | cmp /opt/factory/gc-codex-config.toml -
+            if grep -q planted ~/.codex/config.toml; then exit 1; fi
+            cd /factory/pilot-seats/test-author/.codex; test "$(ls -A)" = hooks.json; cmp /opt/factory/gc-codex-hooks.json hooks.json
+            # The seat that has not started yet still holds the planted settings, so they were there to be refused.
+            grep -q planted ../../implementer/.codex/config.toml''')
+        launches = self.lines('/tmp/lane-b/codex-launches.jsonl')
+        require([row['role'] for row in launches] == ['pilot-test-author'], f'unexpected launches: {launches}')
+
     # The Claude login of a Haiku factory: started by the operator's script with a fake token, it must reach the
     # workers Gas City starts through claude-guard and be written nowhere. Last, the real CLI must get past its
     # first-run screens to its prompt. Nothing here can reach a network.
     def case_installed_login(self, image):
+        if self.profile == 'codex-pilot-v1':
+            return self.codex_login(image)
         require(self.profile == 'haiku-pilot-v1', 'only the Haiku image takes a Claude login: --profile haiku-pilot-v1')
         secret = uuid4().hex
         token = f'fake-login-{secret}'

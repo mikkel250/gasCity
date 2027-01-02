@@ -197,6 +197,12 @@ class FixPlannerTests(unittest.TestCase):
         self.assertFalse((self.output / 'plan.json').exists())
         return caught.exception
 
+    def test_refuses_a_codex_image_before_any_model_call(self):
+        self.profile = 'codex-pilot-v1'
+        for model in (None, runner.CODEX_MODEL):
+            self.refuse('invalid_profile', step(ready()), expected_model=model)
+        self.assertEqual(self.commands, [])
+
     def test_ready_merges_and_emits_a_parentless_seed_and_preflighted_cut_plan(self):
         self.first = rules.reviewed(rules.reported(), rules.reported('F2'))
         with mock.patch.object(preflight, 'preflight_schema2', wraps=preflight.preflight_schema2) as check:

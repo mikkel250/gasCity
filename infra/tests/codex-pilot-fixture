@@ -1,0 +1,34 @@
+#!/bin/bash
+# Gas City sees this process as codex. The guard has already pinned every argument but the final prompt.
+set -euo pipefail
+if [[ $# == 1 ]]; then
+    case "$1" in
+        --version) echo offline-codex-pilot-fixture; exit 0 ;;
+        --help) exit 0 ;;
+    esac
+fi
+jq -nc --arg role "${GC_TEMPLATE:-${GC_AGENT:-}}" --arg comm "$(< "/proc/$$/comm")" \
+    --arg credentials "$(compgen -v | grep -E '^(OPENAI_API_KEY|CODEX_API_KEY|OPENAI_BASE_URL|CHATGPT_BASE_URL)$' | paste -sd ' ' - || true)" \
+    --args '{role: $role, comm: $comm, credentials: ($credentials | split(" ")), effort_variable: null,
+      argv: ($ARGS.positional + ["[omitted]"])}' -- "${@:1:$#-1}" >> /tmp/lane-b/codex-launches.jsonl
+
+# installed-login keeps the real binary, its endpoint and every pinned argument. It only trusts the certificate of the
+# loopback stand-in for that endpoint, and leaves the requests readable.
+if [[ -x /opt/real/codex ]]; then
+    export SSL_CERT_FILE=/tmp/chatgpt.pem
+    exec /opt/real/codex -c features.enable_request_compression=false "$@"
+fi
+# Run the project's SessionStart hook instead of the Cursor event in the shared fixture.
+gc() {
+    if [[ ${3:-} == prime ]]; then
+        cat >/dev/null
+        local hook
+        hook=$(jq -er '.hooks.SessionStart[] | select(.matcher == "") | .hooks[].command' .codex/hooks.json)
+        jq -nc --arg cwd "$PWD" --arg session "$(< /proc/sys/kernel/random/uuid)" \
+            '{hook_event_name:"SessionStart",source:"startup",session_id:$session,cwd:$cwd,model:"gpt-6-luna"}' | sh -c "$hook"
+    else
+        command gc "$@"
+    fi
+}
+# shellcheck source=/dev/null
+source /opt/guard-fixtures/cursor-agent-pilot-fixture

@@ -6,11 +6,15 @@ bd_version=1.3.2
 dolt_version=2.6.0
 cursor_version=2026.11.11-043ef28
 claude_version=2.1.351
+codex_version=0.180.0
 arch=$1
 mode=${2:-factory}
 
 case "$arch" in
     amd64)
+        codex_arch=x86_64
+        codex_archive_sha=2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2
+        codex_sha=046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b
         release_arch=x64
         gc_sha=3a405a5455eb6216f7f65d4516a614e4913d83bc8964df8800e0533ab2d40044
         bd_sha=c6ea3281f6ff82628351b2d0967c9eb85862c8a0ec0ebc24e63e645c8b02462e
@@ -20,6 +24,9 @@ case "$arch" in
         claude_sha=cfd667c3c11e5d8678bc2230a69553bd3941332fb163b201dca7187584440850
         ;;
     arm64)
+        codex_arch=aarch64
+        codex_archive_sha=bb96fb69894e0047233cb116a231cb14048c48245dd3a78cc4133925e5c580d8
+        codex_sha=d18547f82cd1c96d6610efd397cf313a64da3803bc2ee037fe20002ff65d624e
         release_arch=arm64
         gc_sha=e75083c01562b1a66cb1931c336139693f51effa0e48dc91c402556bddf50e72
         bd_sha=39b34a1246b7216031a98ae838c785a7dbba29cf9f50f109114ac462a4b85e7c
@@ -38,6 +45,18 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 case "$mode" in
+    codex)
+        # Release codex-package_SHA256SUMS pins the archive. Also pin bin/codex for offline image assembly.
+        (cd "$tmp" &&
+            curl -q --proto '=https' -fsSL --retry 3 \
+                "https://github.com/openai/codex/releases/download/rust-v$codex_version/codex-package-$codex_arch-unknown-linux-musl.tar.gz" -o codex.tar.gz &&
+            printf '%s  codex.tar.gz\n' "$codex_archive_sha" | sha256sum --check &&
+            tar -xzf codex.tar.gz bin/codex &&
+            printf '%s  bin/codex\n' "$codex_sha" | sha256sum --check)
+        install -d /opt/codex
+        install -m 0755 "$tmp/bin/codex" /opt/codex/codex
+        exit 0
+        ;;
     claude)
         (cd "$tmp" &&
             curl -q --proto '=https' -fsSL --retry 3 \

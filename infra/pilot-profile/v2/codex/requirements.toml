@@ -1,0 +1,4 @@
+# No saved setting may name another provider or endpoint: with this list the CLI ignores every configured base URL.
+allowed_model_providers = ["openai"]
+
+[mcp_servers]

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 # Guard qualification 1-6, 20-21, once per worker CLI. For 7-8 run rehearse-worker-lifecycle.sh settled.
-# GUARD_TEST_CLI limits the run to one of: cursor, claude.
+# GUARD_TEST_CLI limits the run to one of: cursor, claude, codex.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 tests=$PWD/infra/tests/cursor-guard
 image=$(bash infra/tests/cursor-guard/image)
 wf=/opt/factory/pilot-workflow
+seat=/factory/pilot-seats/test-author
 cid=
 trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-phase() { docker exec "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$cli" "$1"; }
+phase() { docker exec --workdir "$seat" "$cid" timeout 80 python3 -I /fixtures/test_guard.py "$cli" "$1"; }
 profile() {
     docker exec -u 0 "$cid" bash -euc 'printf "%s\n" "$1" > /opt/factory/profiles/active.json' _ "$1"
 }
@@ -19,6 +20,10 @@ provider() {
     local options='{"model":"composer-2.5"}' args='["-f","--trust"]'
     [[ $1 != claude ]] || { options='{"model":"claude-haiku-5-5","effort":"low"}'
         args='["--disallowedTools=Agent,Task,Workflow,Skill"]'; }
+    if [[ $1 == codex ]]; then
+        options=$(jq -c .provider.option_defaults profiles/codex-pilot-v1.json)
+        args=$(jq -c .provider.args profiles/codex-pilot-v1.json)
+    fi
     printf '{"name":"%s","command":"%s/%s-guard","option_defaults":%s,"args":%s}' "$1" "$wf" "$2" \
         "${3:-$options}" "${4:-$args}"
 }
@@ -28,12 +33,15 @@ qualify() {
     case $cli in
         cursor) other=claude miscased=Cursor ;;
         claude) other=cursor miscased=Claude ;;
-        *) echo 'expected cursor|claude' >&2; exit 2 ;;
+        codex) other=cursor miscased=Codex ;;
+        *) echo 'expected cursor|claude|codex' >&2; exit 2 ;;
     esac
     # Both entries and both fake CLIs are present, so a wrong choice would run.
     cid=$(docker create --pull never --network none --init --cap-drop ALL --security-opt no-new-privileges:true \
         --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/cursor-guard,readonly" \
         --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/claude-guard,readonly" \
+        --mount "type=bind,source=$PWD/infra/experimental/cursor-guard,target=$wf/codex-guard,readonly" \
+        --mount "type=bind,source=$PWD/profiles/codex-pilot-v1.json,target=/codex.json,readonly" \
         --mount "type=bind,source=$tests,target=/fixtures,readonly" \
         --mount "type=bind,source=$tests/gc,target=/usr/local/bin/gc,readonly" \
         --mount "type=bind,source=$tests/batch-stage,target=$wf/batch-stage,readonly" \
@@ -41,7 +49,12 @@ qualify() {
         --entrypoint sleep "$image" infinity)
     docker start "$cid" >/dev/null
     # A link to a differently named file: the worker must still run as `claude`.
-    docker exec -u 0 "$cid" bash -euc 'mkdir /opt/claude; ln -s /fixtures/cursor-agent /opt/claude/claude'
+    docker exec -u 0 "$cid" bash -euc 'mkdir /opt/claude /opt/codex; ln -s /fixtures/cursor-agent /opt/codex/codex; ln -s /fixtures/cursor-agent /opt/claude/claude'
+    docker exec "$cid" mkdir -p "$seat"
+    # Root-owned copies, as in the image.
+    for file in config.toml hooks.json; do
+        docker exec -i -u 0 "$cid" sh -c 'cat > "$1"' _ "/opt/factory/gc-codex-$file" < "infra/pilot-profile/v2/codex/$file"
+    done
     phase missing
     # A valid, read-only-to-others budget is still untrusted if the worker owns it.
     python3 -I "$tests/profile.py" --cli "$cli" --factory-owned | docker cp -a - "$cid:/opt/factory/"
@@ -59,7 +72,7 @@ qualify() {
     done
     # The CLI is never inferred or defaulted: not from the entry's name, nor from the one known provider.
     for value in '' ',"provider":null' ",\"provider\":\"$cli\"" ',"provider":{}' \
-        ",\"provider\":{\"command\":\"$wf/$cli-guard\"}" ",\"provider\":$(provider codex "$cli")" \
+        ",\"provider\":{\"command\":\"$wf/$cli-guard\"}" ",\"provider\":$(provider unknown "$cli")" \
         ",\"provider\":$(provider "$miscased" "$cli")" ",\"provider\":{\"name\":[\"$cli\"],\"command\":\"$wf/$cli-guard\"}"; do
         profile "{\"worker_wall_time\":\"1h\"$value}"
         phase unknown
@@ -98,6 +111,14 @@ qualify() {
     done
     docker exec -u 0 "$cid" chmod 0644 /opt/factory/profiles/active.json
     phase routes
+    phase saved-settings
+    if [[ $cli == codex ]]; then
+        for file in config.toml hooks.json; do
+            docker exec -u 0 "$cid" chmod 0666 "/opt/factory/gc-codex-$file"
+            phase untrusted-settings
+            docker exec -u 0 "$cid" chmod 0644 "/opt/factory/gc-codex-$file"
+        done
+    fi
     phase controls
     # One hold for both CLIs: the other provider's profile and entry do not get past it.
     phase hold
@@ -116,4 +137,4 @@ qualify() {
     cid=
     echo "Guard qualification passed: $cli"
 }
-for name in ${GUARD_TEST_CLI:-cursor claude}; do qualify "$name"; done
+for name in ${GUARD_TEST_CLI:-cursor claude codex}; do qualify "$name"; done

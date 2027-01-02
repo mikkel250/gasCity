@@ -3,29 +3,35 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
 from time import monotonic, sleep
 
 CLI, PHASE = sys.argv[1:]
-OTHER = {'cursor': 'claude', 'claude': 'cursor'}[CLI]
+OTHER = {'cursor': 'claude', 'claude': 'cursor', 'codex': 'cursor'}[CLI]
 ENTRIES = {name: f'/opt/factory/pilot-workflow/{name}-guard' for name in (CLI, OTHER)}
 GUARD = ENTRIES[CLI]
-PATHS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
+PATHS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude', 'codex': '/opt/codex/codex'}
 # The process name Gas City looks for under each provider's pane.
-COMM = {'cursor': 'cursor-agent', 'claude': 'claude'}
+COMM = {'cursor': 'cursor-agent', 'claude': 'claude', 'codex': 'codex'}
 # What the profile's launches carry: its args, then its model, and for Claude its effort.
-ARGS = {'cursor': ['-f', '--trust'], 'claude': ['--disallowedTools=Agent,Task,Workflow,Skill']}[CLI]
-OPTIONS = {'cursor': ['--model', 'composer-2.5'], 'claude': ['--effort', 'low', '--model', 'claude-haiku-5-5']}[CLI]
+CODEX_ARGS = json.loads(Path('/codex.json').read_text())['provider']['args']
+ARGS = {'codex': CODEX_ARGS, 'cursor': ['-f', '--trust'], 'claude': ['--disallowedTools=Agent,Task,Workflow,Skill']}[CLI]
+OPTIONS = {'codex': ['--dangerously-bypass-approvals-and-sandbox', '--model', 'gpt-6-luna', '-c',
+                     'model_reasoning_effort=medium'],
+           'cursor': ['--model', 'composer-2.5'], 'claude': ['--effort', 'low', '--model', 'claude-haiku-5-5']}[CLI]
 ROUTE = [*ARGS, *OPTIONS]
 # The other provider's, for a profile that names it.
-OTHER_ROUTE = {'claude': ['-f', '--trust', '--model', 'composer-2.5'],
+OTHER_ROUTE = {'codex': ['-f', '--trust', '--model', 'composer-2.5'],
+               'claude': ['-f', '--trust', '--model', 'composer-2.5'],
                'cursor': ['--disallowedTools=Agent,Task,Workflow,Skill', '--effort', 'low',
                           '--model', 'claude-haiku-5-5']}[CLI]
 # Only the Claude worker loses the API credentials; its subscription login stays.
 CREDENTIALS = {'cursor': ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'],
                'claude': ['CLAUDE_CODE_OAUTH_TOKEN']}
+CREDENTIALS['codex'] = CREDENTIALS['cursor']
 STATE = Path('/factory/city/.gc/runtime/cursor-guard')
 HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 EVENTS = Path('/tmp/events')
@@ -34,8 +40,14 @@ os.environ.update(WORKER_WALL_TIME='30m', GC_RIG='untrusted')
 os.environ.update(dict.fromkeys(CREDENTIALS['cursor'], 'fixture-marker'))
 
 
+def prompt(text):
+    return '[first-factory] pilot-test-author-1\n' + text if CLI == 'codex' else text
+
+
 def run(*args, expected=0, reason=None, guard=GUARD, route=ROUTE, **env):
     if args[0] not in ('--help', '--version', 'status', 'clear'):
+        if route == ROUTE:
+            args = (*args[:-1], prompt(args[-1]))
         args = (*route, *args)
     p = subprocess.run([guard, *args], env=os.environ | env, capture_output=True, timeout=35)
     assert p.returncode == expected, (expected, p.returncode)
@@ -63,14 +75,19 @@ def clear(token, restart=False):
         assert (STATE / 'history' / token / 'recovery.json').is_file()
 
 
+def lines():
+    """A reader can catch the CLI halfway through its last line, so leave that one for the next read."""
+    return EVENTS.read_text().rpartition('\n')[0].splitlines()
+
+
 def events():
-    return {e['name']: e for e in map(json.loads, EVENTS.read_text().splitlines())}
+    return {e['name']: e for e in map(json.loads, lines())}
 
 
 def started():
     # Every event but `late`: the stopped CLI's last fork may report itself at any time
     # after the CLI exits, or never if the CLI was killed first. A new launch reports `cli`.
-    return [line for line in EVENTS.read_text().splitlines() if json.loads(line)['name'] != 'late']
+    return [line for line in lines() if json.loads(line)['name'] != 'late']
 
 
 def gone(pid):
@@ -99,7 +116,7 @@ def wait(test):
 
 def start(case, **env):
     EVENTS.write_text('')
-    p = subprocess.Popen([GUARD, *ROUTE, case], env=os.environ | env, stdout=subprocess.DEVNULL)
+    p = subprocess.Popen([GUARD, *ROUTE, prompt(case)], env=os.environ | env, stdout=subprocess.DEVNULL)
     wait(lambda: ('leaf' in events() and gone(events()['cli']['pid'])
                   if case in ('orphan', 'failed-orphan', 'exit129-orphan') else 'ready' in events()))
     return p
@@ -132,7 +149,7 @@ def publish_gate_hold(token):
 def release_controls():
     # With a long worker budget, releasing the helper should free the seat promptly.
     EVENTS.write_text('')
-    p = subprocess.Popen([GUARD, *ROUTE, 'release'])
+    p = subprocess.Popen([GUARD, *ROUTE, prompt('release')])
     wait(lambda: 'helper' in events() and gone(events()['cli']['pid']))
     assert marker(INFLIGHT)['budget_seconds'] == 180 and marker(INFLIGHT)['cli'] == CLI
     helper = events()['helper']
@@ -144,7 +161,7 @@ def release_controls():
     EVENTS.write_text('')
     with (STATE / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        p = subprocess.Popen([GUARD, *ROUTE, '0'])
+        p = subprocess.Popen([GUARD, *ROUTE, prompt('0')])
         wait(lambda: lock_held_by(p.pid))
         sleep(.1)
         assert p.poll() is None and not INFLIGHT.exists() and not events()
@@ -158,7 +175,7 @@ def prepare_controls():
         EVENTS.write_text('')
         ready.unlink(missing_ok=True)
         release.unlink(missing_ok=True)
-        p = subprocess.Popen([GUARD, *ROUTE, '0'], stderr=subprocess.PIPE,
+        p = subprocess.Popen([GUARD, *ROUTE, prompt('0')], stderr=subprocess.PIPE,
                              env=os.environ | dict(GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='blocked'))
         wait(lambda: ready.exists() and ready.read_text().strip())
         parent, child = map(int, ready.read_text().split())
@@ -213,7 +230,7 @@ def prepare_stop_controls():
     pid_file = Path('/tmp/prepare-pid')
     for sig in (signal.SIGTERM, signal.SIGHUP):
         pid_file.unlink(missing_ok=True)
-        p = subprocess.Popen([GUARD, *ROUTE, '0'], env=os.environ | dict(
+        p = subprocess.Popen([GUARD, *ROUTE, prompt('0')], env=os.environ | dict(
             GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='signal'), stdout=subprocess.DEVNULL)
         wait(lambda: pid_file.exists())
         stage = int(pid_file.read_text())
@@ -225,7 +242,7 @@ def prepare_stop_controls():
 
     for sig in (signal.SIGTERM, signal.SIGHUP):
         pid_file.unlink(missing_ok=True)
-        p = subprocess.Popen([GUARD, *ROUTE, '0'], env=os.environ | dict(
+        p = subprocess.Popen([GUARD, *ROUTE, prompt('0')], env=os.environ | dict(
             GC_TEMPLATE='pilot-implementer', FIXTURE_PREPARE='failed-orphan'), stdout=subprocess.DEVNULL)
         wait(lambda: pid_file.exists())
         stage = int(pid_file.read_text())
@@ -316,7 +333,122 @@ def refused_route(reason, *args, **env):
     assert not INFLIGHT.exists() and not HOLD.exists() and not EVENTS.exists(), args
 
 
+def plant(path, text='planted'):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def remove(path):
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+def saved_settings():
+    """What a worker leaves in its CLI's settings directories does not reach the next one."""
+    home, seat, outside = Path.home() / '.codex', Path.cwd() / '.codex', Path('/tmp/outside')
+    if CLI != 'codex':
+        plant(home / '.env')
+        plant(seat / 'config.toml')
+        run('0')
+        assert (home / '.env').read_text() == (seat / 'config.toml').read_text() == 'planted'
+        remove(home)
+        remove(seat)
+        EVENTS.unlink()
+        return
+
+    def restored():
+        run('0')
+        EVENTS.unlink()
+        assert sorted(os.listdir(home)) == ['auth.json', 'config.toml', 'sessions'] and os.listdir(seat) == ['hooks.json']
+        for path, source in ((home / 'config.toml', 'config'), (seat / 'hooks.json', 'hooks')):
+            suffix = path.suffix
+            assert not path.is_symlink() and path.read_bytes() == Path(f'/opt/factory/gc-codex-{source}{suffix}').read_bytes()
+        assert (home / 'auth.json').read_text() == 'login' and (home / 'sessions/2026/rollout.jsonl').read_text() == 'record'
+        assert sorted(p.name for p in outside.iterdir()) == ['file'] and (outside / 'file').read_text() == 'mine'
+
+    plant(outside / 'file', 'mine')
+    plant(home / 'auth.json', 'login')
+    # Variables inherited from the tmux server do not move the reset or the programs the hooks run.
+    run('0', HOME='/tmp/outside', GC_BIN='/tmp/outside/gc', PATH='/tmp/outside:' + os.environ['PATH'])
+    assert events()['cli']['environment'] == [
+        '/home/factory', '/usr/local/bin/gc',
+        '/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'], events()['cli']
+    EVENTS.unlink()
+    assert os.listdir(outside) == ['file']
+    (home / 'auth.json').chmod(0o400)
+    plant(home / 'sessions/2026/rollout.jsonl', 'record')
+    restored()  # Nothing is there yet.
+    for path in (home / 'config.toml', home / '.env', home / 'hooks.json', home / 'work.config.toml', home / 'rules/x.rules',
+                 home / 'config.toml.new/x', seat / 'config.toml', seat / 'hooks.json', seat / 'hooks.json.new', seat / 'rules/x'):
+        plant(path)
+    restored()
+    for path, target in ((home / 'config.toml', outside / 'file'), (home / '.env', outside / 'file'),
+                         (home / 'rules', outside), (home / 'config.toml.new', outside / 'new'),
+                         (seat / 'hooks.json', outside / 'file'), (seat / 'config.toml', outside / 'file'),
+                         (seat / 'sessions', outside)):
+        remove(path)
+        path.symlink_to(target)
+    restored()
+    remove(home / 'config.toml')
+    plant(home / 'config.toml/x')  # A directory under the file's name.
+    restored()
+
+    def refused(cwd=None, reason='cannot restore the Codex settings'):
+        suspensions = Path('/tmp/suspensions')
+        suspensions.unlink(missing_ok=True)
+        before = Path.cwd()
+        os.chdir(cwd or before)
+        run('0', expected=75, reason=reason)
+        os.chdir(before)
+        assert not EVENTS.exists() and not INFLIGHT.exists() and not HOLD.exists() and suspensions.exists()
+        assert (outside / 'file').read_text() == 'mine' and sorted(p.name for p in outside.iterdir()) == ['file']
+
+    refused(cwd='/factory')
+    for directory in (home, seat):
+        aside = directory.with_name('aside')
+        directory.rename(aside)
+        directory.symlink_to(outside)
+        refused()
+        directory.unlink()
+        directory.write_text('not a directory')
+        refused()
+        directory.unlink()
+        aside.rename(directory)
+        plant(directory / 'locked/x')
+        (directory / 'locked').chmod(0)
+        refused()
+        (directory / 'locked').chmod(0o700)
+        restored()
+    # A linked login or session directory is not kept.
+    for name in ('auth.json', 'sessions'):
+        remove(home / name)
+        (home / name).symlink_to(outside)
+    run('0')
+    EVENTS.unlink()
+    assert os.listdir(home) == ['config.toml'] and os.listdir(outside) == ['file']
+
+
 def routes():
+    if CLI == 'codex':
+        env = dict.fromkeys(('OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL', 'CODEX_BASE_URL',
+                             'CHATGPT_BASE_URL', 'CODEX_REFRESH_TOKEN_URL_OVERRIDE', 'HTTP_PROXY', 'HTTPS_PROXY',
+                             'https_proxy', 'ALL_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR'), 'fixture-marker')
+        run('0', **env)
+        assert identity(events()['cli']) and not INFLIGHT.exists()
+        EVENTS.unlink()
+        for extra in ('resume', 'exec', 'login', '-mfast', '-pbad', '--enable=apps', '--config=x', '-cx=y', '-'):
+            refused_route('Codex launch', *ROUTE, extra)
+            refused_route('Codex launch', *ROUTE, extra, prompt('0'))
+        for wrong in (ROUTE, ROUTE + ['-c', 'service_tier=priority', prompt('0')],
+                      ROUTE[:-1] + ['model_reasoning_effort=high', prompt('0')],
+                      ROUTE[:-3] + ['other', *ROUTE[-2:], prompt('0')],
+                      ROUTE[:-4] + ['-m', *ROUTE[-3:], prompt('0')]):
+            refused_route('Codex launch', *wrong)
+        refused_route('must start', *ROUTE[1:], prompt('0'))
+        refused_route('must start', 'resume', *ROUTE, prompt('0'))
+        return
     # Every shape Gas City has launched: a worker, the manual probe or a retry, and a resumed session.
     claude = ['--settings', '/factory/city/.gc/settings.json']
     honest = {'cursor': [ROUTE, [*ROUTE, '--resume']],
@@ -337,7 +469,7 @@ def routes():
     for reason, args in (
         (first, ['0']), (first, [*OPTIONS, '0']), (first, [*ARGS[:-1], *OPTIONS, '0']),
         (first, [ARGS[0] + 'x', *ARGS[1:], *OPTIONS, '0']), (first, [*OPTIONS, *ARGS, '0']),
-        (first, ['--', *ROUTE, '0']),
+        (first, ['--', *ROUTE, prompt('0')]),
         (other, [*ROUTE, '--tools', 'default', '0']), (other, [*ROUTE, '--tools=default', '0']),
         (other, [*ROUTE, '--allowedTools=Agent', '0']), (other, [*ROUTE, '--allowed-tools', 'Agent', '0']),
         (other, [*ROUTE, '--disallowedTools=', '0']), (other, [*ROUTE, '--disallowed-tools', 'Bash', '0']),
@@ -531,6 +663,11 @@ elif phase == 'luna-model':
         refused_route('--model gpt-6-luna-medium exactly once', *ARGS, '--model', model, '0')
     run('0', route=[*ARGS, '--model', 'gpt-6-luna-medium'])
     EVENTS.unlink()
+elif phase == 'saved-settings':
+    saved_settings()
+elif phase == 'untrusted-settings':
+    run('0', expected=75, reason='cannot restore the Codex settings')
+    assert not EVENTS.exists() and not INFLIGHT.exists()
 elif phase == 'routes':
     routes()
 elif phase == 'named-by-profile':

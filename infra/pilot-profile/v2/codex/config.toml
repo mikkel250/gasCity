@@ -1,0 +1,25 @@
+[hooks.state]
+
+[hooks.state."/factory/pilot-seats/test-author/.codex/hooks.json:pre_compact:0:0"]
+trusted_hash = "sha256:838f7472319ef6ea38bb5487c52d14b14f838e20dc2d986382685e658813c27f"
+
+[hooks.state."/factory/pilot-seats/test-author/.codex/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:8f0a1a7bc2783a8b23c56f3a52924b9bf5afb353c87b28b2cad9cb5e0393b4cb"
+
+[hooks.state."/factory/pilot-seats/test-author/.codex/hooks.json:user_prompt_submit:0:0"]
+trusted_hash = "sha256:3260a3ade74575354763aaceda14d130905d521d1fff2c01f2da07de012d2688"
+
+[hooks.state."/factory/pilot-seats/test-author/.codex/hooks.json:user_prompt_submit:0:1"]
+trusted_hash = "sha256:60a172575a4d09c695edb7efdc4894657be67717972c2d0afa6ba4024056535f"
+
+[hooks.state."/factory/pilot-seats/implementer/.codex/hooks.json:pre_compact:0:0"]
+trusted_hash = "sha256:838f7472319ef6ea38bb5487c52d14b14f838e20dc2d986382685e658813c27f"
+
+[hooks.state."/factory/pilot-seats/implementer/.codex/hooks.json:session_start:0:0"]
+trusted_hash = "sha256:8f0a1a7bc2783a8b23c56f3a52924b9bf5afb353c87b28b2cad9cb5e0393b4cb"
+
+[hooks.state."/factory/pilot-seats/implementer/.codex/hooks.json:user_prompt_submit:0:0"]
+trusted_hash = "sha256:3260a3ade74575354763aaceda14d130905d521d1fff2c01f2da07de012d2688"
+
+[hooks.state."/factory/pilot-seats/implementer/.codex/hooks.json:user_prompt_submit:0:1"]
+trusted_hash = "sha256:60a172575a4d09c695edb7efdc4894657be67717972c2d0afa6ba4024056535f"

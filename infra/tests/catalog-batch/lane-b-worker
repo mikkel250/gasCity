@@ -1,8 +1,7 @@
 #!/usr/bin/python3 -I
 """Fake worker CLI for the Lane B batch rehearsal: one scripted worker per launch, no model.
 
-The real guard starts it as /opt/cursor-agent/cursor-agent or, in the Haiku image, as
-/opt/claude/claude. It claims its bead through
+The real guard starts it as /opt/cursor-agent/cursor-agent, /opt/claude/claude or /opt/codex/codex. It claims its bead through
 Gas City, changes the worktree prepare made, and lingers after the drain like the real CLI.
 /tmp/lane-b/script.json maps "BEAD/STAGE/ITERATION" to an action; the default is "good". "solution:NAME" is the
 change in the fixture directory NAME of the bead. While /tmp/lane-b/keep-received exists, the worker also records
@@ -51,6 +50,13 @@ def shown(args):
 
 def start_session(comm, args):
     """Run the session-start hook the way this CLI does. Returns the context it gives Cursor."""
+    if comm == 'codex':
+        hooks = json.loads(Path('.codex/hooks.json').read_bytes())['hooks']['SessionStart']
+        command, = [hook['command'] for group in hooks if not group['matcher'] for hook in group['hooks']]
+        event = dict(hook_event_name='SessionStart', source='startup', session_id=str(uuid4()),
+                     cwd=os.getcwd(), model='gpt-6-luna')
+        return subprocess.run(['sh', '-c', command], input=json.dumps(event), text=True, check=True,
+                              stdout=subprocess.PIPE, timeout=30).stdout
     if comm != 'claude':
         return gc('prime', '--hook',
                   input=json.dumps({'hook_event_name': 'sessionStart', 'conversation_id': str(uuid4())}))
@@ -152,8 +158,8 @@ def main():
     comm = Path('/proc/self/comm').read_text().strip()
     # How it was started: the process name, the flags, and credentials by name only.
     record('launch', session=session, role=os.environ.get('GC_TEMPLATE'), comm=comm,
-           argv=shown(args),
-           credentials=sorted(set(CREDENTIALS) & os.environ.keys()),
+           argv=[*args[:-1], '[omitted]'] if comm == 'codex' else shown(args),
+           credentials=sorted({*CREDENTIALS, 'OPENAI_API_KEY', 'CODEX_API_KEY'} & os.environ.keys()),
            effort_variable=os.environ.get('CLAUDE_CODE_EFFORT_LEVEL'))
     context = start_session(comm, args)
     print('❯ ', flush=True)

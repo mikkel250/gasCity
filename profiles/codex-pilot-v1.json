@@ -1,0 +1,74 @@
+{
+  "name": "codex-pilot-v1",
+  "schema_version": 2,
+  "provider": {
+    "name": "codex",
+    "builtin_ancestor": "codex",
+    "command": "/opt/factory/pilot-workflow/codex-guard",
+    "args": [
+      "--no-daemon", "-c",
+      "projects./factory/pilot-seats/test-author.trust_level=trusted", "-c",
+      "projects./factory/pilot-seats/implementer.trust_level=trusted", "--strict-config",
+      "-c", "service_tier=default",
+      "-c", "model_catalog_json=/opt/codex/model.json",
+      "-c", "features.fast_mode=false",
+      "-c", "features.ultrafast_mode=false",
+      "-c", "features.multi_agent=false",
+      "-c", "features.multi_agent_v2=false",
+      "-c", "agents.enabled=false",
+      "-c", "web_search=disabled",
+      "-c", "features.apps=false",
+      "-c", "features.plugins=false",
+      "-c", "features.image_generation=false",
+      "-c", "tools.experimental_request_user_input.enabled=false",
+      "-c", "features.goals=false",
+      "-c", "features.browser_use=false",
+      "-c", "features.computer_use=false",
+      "-c", "check_for_update_on_startup=false",
+      "-c", "forced_login_method=chatgpt",
+      "-c", "cli_auth_credentials_store=file"
+    ],
+    "option_defaults": {"model": "gpt-6-luna", "permission_mode": "unrestricted", "effort": "medium"}
+  },
+  "roles": {
+    "pilot-test-author": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "wake_mode": "fresh",
+      "work_dir": "/factory/pilot-seats/test-author"
+    },
+    "pilot-implementer": {
+      "provider": "codex",
+      "model": "gpt-6-luna",
+      "wake_mode": "fresh",
+      "work_dir": "/factory/pilot-seats/implementer"
+    }
+  },
+  "planner": {
+    "mode": "one-shot",
+    "provider": "codex",
+    "model": "gpt-6-luna",
+    "timeout": "10m"
+  },
+  "max_active_sessions": 2,
+  "max_worker_seats": 1,
+  "max_open_pilot_workflows": 1,
+  "skipped_orders": ["mol-dog-stale-db"],
+  "max_attempts_per_step": 2,
+  "worker_wall_time": "30m",
+  "gate_timeout": "168h",
+  "formulas": {
+    "catalog-batch-5": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-batch-6": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-batch-7": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-batch-8": {"max_attempts_per_step": 2, "gate_timeout": "168h"},
+    "catalog-cli": {"max_attempts_per_step": 1, "gate_timeout": "2m"},
+    "catalog-whitespace": {"max_attempts_per_step": 1, "gate_timeout": "2m"}
+  },
+  "superpowers_revision": "22f0b463e7a5e579904dd6211a520321035526f7",
+  "review_stages": [],
+  "escalation": null,
+  "optional_verification": [],
+  "pr_grouping_policy": "one-per-plan",
+  "objective": "accepted-beads-per-unit-of-included-quota"
+}
