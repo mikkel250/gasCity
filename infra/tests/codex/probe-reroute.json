@@ -1,0 +1,117 @@
+{
+  "status": 0,
+  "events": [
+    {
+      "type": "thread.started",
+      "thread_id": "fixture"
+    },
+    {
+      "type": "turn.started"
+    },
+    {
+      "type": "error",
+      "message": "Reconnecting... 2/5 (stream disconnected before completion: WebSocket protocol error: HTTP version must be 1.1 or higher)"
+    },
+    {
+      "type": "error",
+      "message": "Reconnecting... 3/5 (stream disconnected before completion: WebSocket protocol error: HTTP version must be 1.1 or higher)"
+    },
+    {
+      "type": "error",
+      "message": "Reconnecting... 4/5 (stream disconnected before completion: WebSocket protocol error: HTTP version must be 1.1 or higher)"
+    },
+    {
+      "type": "error",
+      "message": "Reconnecting... 5/5 (stream disconnected before completion: WebSocket protocol error: HTTP version must be 1.1 or higher)"
+    },
+    {
+      "type": "item.completed",
+      "item": {
+        "id": "item_0",
+        "type": "error",
+        "message": "Falling back from WebSockets to HTTPS transport. stream disconnected before completion: WebSocket protocol error: HTTP version must be 1.1 or higher",
+        "severity": "warning"
+      }
+    },
+    {
+      "type": "item.completed",
+      "item": {
+        "id": "item_1",
+        "type": "error",
+        "message": "model rerouted: gpt-6-luna -> gpt-6.2-sol (HighRiskCyberActivity)"
+      }
+    },
+    {
+      "type": "item.completed",
+      "item": {
+        "id": "item_2",
+        "type": "error",
+        "message": "Your account was flagged for potentially high-risk cyber activity and this request was routed to gpt-5.2 as a fallback. To regain access to gpt-5.3-codex, apply for trusted access: https://chatgpt.com/cyber or learn more: https://developers.openai.com/codex/concepts/cyber-safety",
+        "severity": "warning"
+      }
+    },
+    {
+      "type": "item.completed",
+      "item": {
+        "id": "item_3",
+        "type": "agent_message",
+        "text": "OK",
+        "phase": "final_answer"
+      }
+    },
+    {
+      "type": "turn.completed",
+      "usage": {
+        "input_tokens": 15,
+        "cached_input_tokens": 1,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_output_tokens": 1
+      }
+    }
+  ],
+  "exec_session": [
+    {
+      "type": "turn_context",
+      "payload": {
+        "model": "gpt-6-luna",
+        "effort": "high"
+      }
+    },
+    {
+      "type": "event_msg",
+      "payload": {
+        "type": "task_complete",
+        "root_turn_id": "fixture",
+        "turn_id": "fixture",
+        "last_agent_message": "OK",
+        "started_at": 1798883190,
+        "completed_at": 1798883196,
+        "duration_ms": 6173,
+        "time_to_first_token_ms": 6164
+      }
+    }
+  ],
+  "tui_session": [
+    {
+      "type": "turn_context",
+      "payload": {
+        "model": "gpt-6-luna",
+        "effort": "medium"
+      }
+    },
+    {
+      "type": "event_msg",
+      "payload": {
+        "type": "task_complete",
+        "root_turn_id": "fixture",
+        "turn_id": "fixture",
+        "last_agent_message": "OK",
+        "started_at": 1798883191,
+        "completed_at": 1798883197,
+        "duration_ms": 6120,
+        "time_to_first_token_ms": 6111
+      }
+    }
+  ]
+}

@@ -20,8 +20,9 @@ import time
 import uuid
 
 if __package__:
-    from . import preflight, scope
+    from . import codex_exec, preflight, scope
 else:
+    import codex_exec
     import preflight
     import scope
 
@@ -32,6 +33,10 @@ RUN_MODE_RULES = HERE / 'run-mode-rules.txt'
 PLAN_SCHEMA = HERE / 'plan-schema.json'
 MODEL = 'composer-2.5'
 LUNA_MODEL = 'gpt-6-luna-medium'
+CODEX_MODEL = 'gpt-6-luna'
+CODEX_PROFILE = 'codex-pilot-v1'
+CODEX = '/opt/codex/codex'
+CODEX_EXEC = '/opt/codex/codex_exec.py'
 HAIKU_MODEL = 'claude-haiku-5-5'
 HAIKU_PROFILE = 'haiku-pilot-v1'
 CLAUDE = '/opt/claude/claude'
@@ -43,7 +48,7 @@ CLAUDE_EFFORT = ('--env', 'CLAUDE_CODE_EFFORT_LEVEL=high')
 # The approved profiles and the model each plans with, as in validate-profile.py; a test keeps the two equal.
 # With `auto`, Cursor picks the model, so no name can be required of the CLI's report.
 PLANNER_MODELS = {'composer-pilot-v2': MODEL, 'auto-pilot-v1': 'auto', 'luna-pilot-v1': LUNA_MODEL,
-                  HAIKU_PROFILE: HAIKU_MODEL}
+                  HAIKU_PROFILE: HAIKU_MODEL, CODEX_PROFILE: CODEX_MODEL}
 # The names accepted in the CLI's report, by requested model: the display name its init event gives, or the slug.
 # For Luna the CLI's model list says 'GPT-6 Luna Medium', and a live init event (December 29, 2026) added the
 # context size: 'GPT-6 Luna 272K Medium'. The CLI's own state gave that name to gpt-6-luna, medium, not fast.
@@ -59,6 +64,7 @@ SPEC = '/planner/spec.md'
 SCHEMA = '/planner/plan-schema.json'
 # Linux passes at most 128 KiB in one argument; leave room for correction history.
 PROMPT_LIMIT = 96 * 1024
+CODEX_PROMPT_LIMIT = 512 * 1024  # Includes repository contents; sent on stdin, not in argv.
 RETRY_ERROR_LIMIT = 4096
 STREAM_LIMIT = 8 * 1024 * 1024
 STDERR_LIMIT = 1024 * 1024
@@ -615,8 +621,72 @@ def judge_claude(stream, status):
     return stream['text']
 
 
+def read_codex_stream(data):
+    """One 0.180.0 exec turn, prefixed by the checked projection of its one private rollout."""
+    seen = dict(models=[], text=None, result=None, failure=None, error=None, completed=False)
+    try:
+        lines = iter(data.removesuffix(b'\n').split(b'\n'))
+        session = json.loads(next(lines), object_pairs_hook=preflight.unique_json_object)
+        if session['type'] != 'gascity.session':
+            raise ValueError
+        contexts = session['contexts']
+        if contexts != [[CODEX_MODEL, 'high']]:
+            seen['failure'] = 'model_mismatch'
+        else:
+            seen['models'] = [CODEX_MODEL]
+        seen['error'] = session['codex_error_info']
+        seen['completed'] = session['completed'] is True
+        for required in ('thread.started', 'turn.started'):
+            if json.loads(next(lines), object_pairs_hook=preflight.unique_json_object)['type'] != required:
+                raise ValueError
+        for line in lines:
+            event = json.loads(line, object_pairs_hook=preflight.unique_json_object)
+            if seen['result'] is not None:
+                raise ValueError
+            kind = event['type']
+            if kind in ('turn.completed', 'turn.failed'):
+                seen['result'] = event
+            elif kind in ('item.started', 'item.completed', 'item.updated'):
+                item = event['item']
+                if item['type'] == 'error':
+                    if item['message'].startswith('model rerouted:'):
+                        seen['failure'] = 'model_rerouted'
+                    elif item.get('severity') != 'warning':
+                        raise ValueError
+                elif item['type'] == 'agent_message':
+                    if kind == 'item.completed' and item.get('phase') == 'final_answer':
+                        if seen['text'] is not None or not isinstance(item['text'], str):
+                            raise ValueError
+                        seen['text'] = item['text']
+                elif item['type'] != 'reasoning':
+                    seen['failure'] = seen['failure'] or 'tool_used'
+            elif kind != 'error':
+                raise ValueError
+        if not data.endswith(b'\n'):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError, StopIteration, RecursionError):
+        seen['failure'] = seen['failure'] or 'no_result'
+    return seen
+
+
+def judge_codex(stream, status):
+    if stream['failure']:
+        raise Refused(stream['failure'], 'invalid Codex call or unexpected model route')
+    kind = (stream['result'] or {}).get('type')
+    if status == 1 and kind == 'turn.failed':
+        if stream['error'] == 'usage_limit_exceeded':
+            raise Refused('quota', 'Codex rejected the call: usage_limit_exceeded')
+        if stream['error'] == 'unauthorized':
+            raise Refused('auth', 'Codex rejected the login')
+    if status != 0 or kind != 'turn.completed' or not stream['completed'] or not (stream['text'] or '').strip():
+        raise Refused('no_result', 'Codex did not complete one successful turn with a final answer')
+    return stream['text']
+
+
 def judge_call(stream, status, model):
     """Return the model's answer, or refuse a call that cannot be trusted. None of these is retried."""
+    if model == CODEX_MODEL:
+        return judge_codex(stream, status)
     if model == HAIKU_MODEL:
         return judge_claude(stream, status)
     models = stream['models']

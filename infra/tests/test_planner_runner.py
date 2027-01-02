@@ -203,6 +203,88 @@ def create_options(name, network):
             '--entrypoint', '/opt/cursor-agent/cursor-agent']
 
 
+
+def codex_fixture(case='ok'):
+    return json.loads((ROOT / f'infra/tests/codex/probe-{case}.json').read_bytes())
+
+
+def codex_stream(case='ok', text='OK', change=None):
+    fixture = codex_fixture(case)
+    events, session = fixture['events'], fixture['exec_session']
+    if change:
+        change(events, session)
+    for event in events:
+        if event.get('item', {}).get('phase') == 'final_answer':
+            event['item']['text'] = text
+    return b''.join(json.dumps(row).encode() + b'\n' for row in [runner.codex_exec.summary(session), *events])
+
+
+class CodexCallTests(unittest.TestCase):
+    def judge(self, data, status=0):
+        return runner.judge_call(runner.read_codex_stream(data), status, runner.CODEX_MODEL)
+
+    def test_pinned_cli_rollouts_and_events(self):
+        self.assertEqual(self.judge(codex_stream()), 'OK')
+        for case, reason in [('limit', 'quota'), ('auth', 'auth'), ('reroute', 'model_rerouted')]:
+            with self.subTest(case=case), self.assertRaisesRegex(runner.Refused, '^' + reason + ':'):
+                self.judge(codex_stream(case), codex_fixture(case)['status'])
+        for case in ('ok', 'limit', 'auth', 'reroute'):
+            fixture = codex_fixture(case)
+            worker = runner.codex_exec.summary(fixture['tui_session'])
+            self.assertEqual(worker['contexts'], [[runner.CODEX_MODEL, 'medium']])
+            self.assertEqual(worker['codex_error_info'], {'limit': 'usage_limit_exceeded', 'auth': 'unauthorized'}.get(case))
+
+    def test_only_a_structured_failed_call_confirms_a_limit(self):
+        for status, change in [(0, None), (1, lambda e, s: s[-1]['payload']['error'].pop('codex_error_info')),
+                               (1, lambda e, s: e.pop()), (1, lambda e, s: s[-1]['payload']['error'].update(
+                                   codex_error_info='rate_limit_reached'))]:
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(codex_stream('limit', change=change), status)
+
+    def test_rejects_an_incomplete_or_extra_turn_or_tool_or_changed_request(self):
+        for change in (lambda e, s: e.pop(), lambda e, s: e.pop(-2), lambda e, s: e.append(e[-1]),
+                       lambda e, s: e.append({'type': 'error'}), lambda e, s: e[-2]['item'].update(phase='commentary'),
+                       lambda e, s: e[-2]['item'].update(text=None, phase=None), lambda e, s: e.insert(-1, e[-2])):
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(codex_stream(change=change))
+        for data, status in ((codex_stream()[:-1], 0), (codex_stream() + b'{', 0), (codex_stream(), 1), (b'', 1)):
+            with self.assertRaisesRegex(runner.Refused, '^no_result:'):
+                self.judge(data, status)
+        for change in (lambda e, s: s.pop(0), lambda e, s: s.insert(0, s[0]),
+                       lambda e, s: s[0]['payload'].update(model='other'), lambda e, s: s[0]['payload'].update(effort='max')):
+            with self.assertRaisesRegex(runner.Refused, '^model_mismatch:'):
+                self.judge(codex_stream(change=change))
+        for item in ('command_execution', 'mcp_tool_call', 'web_search', 'collab_tool_call', 'file_change'):
+            with self.assertRaisesRegex(runner.Refused, '^tool_used:'):
+                self.judge(codex_stream(change=lambda e, s: e.insert(2, {'type': 'item.started', 'item': {'type': item}})))
+
+    def test_login_and_output_are_checked_inside_the_container(self):
+        bridge = runner.codex_exec
+        login = {'auth_mode': 'chatgpt', 'tokens': {'access_token': 'marker-access', 'refresh_token': '',
+                                                    'id_token': 'marker-id'}}
+        with tempfile.TemporaryDirectory() as work:
+            auth = Path(work) / 'auth.json'
+            for bad in ({}, {**login, 'OPENAI_API_KEY': 'key'}, {**login, 'auth_mode': 'apikey'},
+                        {**login, 'tokens': {**login['tokens'], 'refresh_token': 'not-blank'}}):
+                auth.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    bridge.login_tokens(auth)
+            auth.write_text(json.dumps(login))
+            tokens = bridge.login_tokens(auth)
+            self.assertEqual(set(tokens), {b'marker-access', b'marker-id'})
+            for echo in (*tokens, b'eyJheader.eyJbody.signature', b'sk-proj-' + b'x' * 40,
+                         br'{"text":"marker-\u0069d"}'):
+                for streams in ((b'output', echo), (echo, b'warning')):
+                    self.assertTrue(bridge.sensitive(streams, tokens))
+
+    def test_capture_is_bounded_even_for_a_fast_exit(self):
+        for pipe in (1, 2):
+            with subprocess.Popen([sys.executable, '-c', f'import os; os.write({pipe}, b"x" * 1025)'],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                with self.assertRaises(OverflowError):
+                    runner.codex_exec.capture(process, (1024, 1024), timeout=10)
+
+
 class PlannerRunnerTests(unittest.TestCase):
     """The runner's own rules, with Docker replaced by canned streams."""
 
