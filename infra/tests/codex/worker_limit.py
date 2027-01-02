@@ -25,6 +25,12 @@ def docker(*args, **kwargs):
     return subprocess.run(['docker', '--context', batch.CONTEXT, *args], check=True, capture_output=True, timeout=300, **kwargs).stdout.decode()
 
 
+def claimed(inside):
+    """Gas City's own record. The stub only knows that it sent the claim command."""
+    beads = json.loads(docker(*inside, 'gc', 'bd', 'list', '--status', 'in_progress', '--limit', '0', '--json'))
+    return [bead['id'] for bead in beads if bead.get('assignee')]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('image')
@@ -72,6 +78,9 @@ def main():
                     try:
                         batch.wait_guard(run, subprocess.CompletedProcess((), 2, b'', b''))
                     except batch.Pause as exc:
+                        beads = claimed(inside)
+                        if bool(beads) != args.claim:
+                            raise SystemExit(f'FAIL: the worker holds {beads or "no bead"}, {"with" if args.claim else "without"} --claim')
                         print(f'PASS paused after {time.monotonic() - began:.0f} s: {exc}', json.dumps(run.current['rejection']), flush=True)
                         break
                 else:

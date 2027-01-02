@@ -98,6 +98,7 @@ class Stub(BaseHTTPRequestHandler):
 
 def serve():
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(STATE / 'cert.pem', STATE / 'key.pem')
     with ThreadingHTTPServer(('127.0.0.1', 443), Stub) as server:
         server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -118,7 +119,17 @@ def shim(args):
             '--add-host', 'chatgpt.com:127.0.0.1', '--add-host', 'auth.openai.com:127.0.0.1', '--mount', f'type=bind,src={state},dst=/state',
             '--mount', f'type=bind,src={state}/login.py,dst=/login-test.py,readonly',
             '--mount', f'type=bind,src={state}/cert.pem,dst=/etc/ssl/certs/ca-certificates.crt,readonly', args[image], '-c', SERVE, '_']
-    os.execv((state / 'real-docker').read_text(), ['docker', *args])
+    real, fault = (state / 'real-docker').read_text(), state / 'accept-fault'
+    if args[-1] == 'accept' and fault.exists():
+        kind = fault.read_text()
+        fault.unlink()
+        if kind == 'lost':  # The login is replaced, and codex-login never hears of it.
+            subprocess.run([real, *args], check=True, stdout=subprocess.DEVNULL)
+            sys.exit(125)
+        args[args.index('--entrypoint') + 1] = '/bin/sh'
+        image = next(i for i, arg in enumerate(args) if arg.startswith('sha256:'))
+        args[image + 1:image + 1] = ['-c', 'sleep 3; exec /usr/bin/python3 "$@"', '_']
+    os.execv(real, ['docker', *args])
 
 
 class Checks:
@@ -219,6 +230,23 @@ class Checks:
         self.login('1')  # Running it again replaces the login.
         assert self.auth(1)['tokens']['account_id'].endswith('-4')
         print('PASS refused sign-ins change nothing; another sign-in replaces')
+
+    def interrupted(self):
+        fault = self.state / 'accept-fault'
+        self.case(account='acct-' + MARK + '-5')
+        fault.write_text('slow')
+        started = self.start('1')
+        while fault.exists():
+            time.sleep(.1)
+        time.sleep(1)
+        os.killpg(started[0], signal.SIGINT)
+        assert 'stopped; the new login is saved' in self.finish(started, 1)
+        assert self.auth(1)['tokens']['account_id'].endswith('-5') and self.auth(1, 'run')['tokens']['account_id'].endswith('-5')
+        self.case(account='acct-' + MARK + '-4')
+        fault.write_text('lost')
+        self.login('1')
+        assert self.auth(1)['tokens']['account_id'].endswith('-4') and not fault.exists()
+        print('PASS a sign-in that is interrupted or loses its answer while it replaces a login finishes, and says so')
 
     def probes(self):
         self.case(account='acct-' + MARK + '-4')
@@ -330,7 +358,7 @@ def main(image):
     with tempfile.TemporaryDirectory() as temp:
         checks = Checks(image, Path(temp).resolve())
         try:
-            for step in (checks.sign_in, checks.refusals, checks.probes, checks.copies, checks.reviewer, checks.secrets):
+            for step in (checks.sign_in, checks.refusals, checks.interrupted, checks.probes, checks.copies, checks.reviewer, checks.secrets):
                 step()
         finally:
             for volume in (*checks.volumes.values(), checks.city + '_city-home'):
