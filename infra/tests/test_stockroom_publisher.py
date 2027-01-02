@@ -403,8 +403,10 @@ class StockroomTests(catalog.Fixture):
                 self.merge_refused('merge_mismatch', recover=True)
         with mock.patch.dict(self.pull['head'], sha=self.base):
             self.merge_refused('pr_mismatch', recover=True)
-        self.upstream = self.base
-        self.merge_refused('base_drift', recover=True)
+        self.upstream = self.base  # A delayed read of main must stay retryable once the PR is merged.
+        self.merge_refused('transport_error', recover=True)
+        self.upstream = self.merged
+        self.assertEqual(stockroom.merge(self.target, self.receipt, recover=True), self.merged)
         self.assertEqual(self.writes, ['PUT'])
 
     def test_merge_refuses_wrong_bot_or_replaced_fork_before_sync(self):

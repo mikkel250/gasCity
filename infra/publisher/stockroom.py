@@ -280,10 +280,16 @@ def merge(target, receipt, *, recover=False):
     if not pub.SHA.fullmatch(commit or ''):
         raise Refused('merge_mismatch')
     actual = pub.api(token, f'/repos/{upstream}/git/commits/{commit}')
-    if (not actual or actual['sha'] != commit or actual['tree']['sha'] != receipt['tree']
+    if not actual:
+        raise Refused('transport_error')
+    if (actual['sha'] != commit or actual['tree']['sha'] != receipt['tree']
             or [parent['sha'] for parent in actual['parents']] != [base, sha]):
         raise Refused('merge_mismatch')
-    pub.verify_ref(token, upstream, 'main', commit)
+    try:
+        pub.verify_ref(token, upstream, 'main', commit)
+    except Refused:
+        # The PR is merged, but GitHub can briefly show the old main. Resume checks again.
+        raise Refused('transport_error') from None
     return commit
 
 

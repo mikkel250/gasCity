@@ -22,7 +22,7 @@ Only these need owner approval:
 3. **Repository permissions, owner-merge PRs and publishing:** changing repository access, branch protection or merge settings; pushing directly to `main`; enabling auto-merge; merging an owner-merge PR (see Git and pull requests); or publishing anywhere except branches and PRs on this repo's GitHub remote. Exception: `factory-run` may publish and merge in the project repositories approved in charter §4.1 item 7.
 4. **Irreversible loss:** deleting backups under `~/.local/state/gascity/backups/`, touching data outside this project and its Docker resources, or any destructive change to factory volumes without a verified snapshot first.
 5. **Credentials:** steps that need the owner's own login (such as a Cursor browser login), or that would expose credentials in Git, logs or prompts.
-6. **Factory invariants:** changing the invariants in charter §4.1 (test-first, authoritative deterministic gates, factory stops at an open PR, oracles outside the worker container, and so on).
+6. **Factory invariants:** changing the invariants in charter §4.1 (test-first, authoritative deterministic gates, where the factory may merge, oracles outside the worker container, and so on).
 
 When you reach a hard stop, finish everything else you can first, then ask once with everything the owner needs to decide.
 
