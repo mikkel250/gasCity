@@ -1,4 +1,5 @@
 """One locked journal of immutable queue inputs. Only the run's own record advances an item."""
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -50,6 +51,15 @@ def items(root):
     return entries
 
 
+def unfinished(data):
+    return data.get('summary', {}).get('outcome') in (None, 'paused', 'no_result')
+
+
+def merged(root, item):
+    data = read(root / item['id'] / 'run.json')
+    return bool(data) and data.get('summary', {}).get('outcome') == 'merged'
+
+
 def add(root, args):
     queue = items(root)
     opts = options(args)
@@ -66,9 +76,13 @@ def add(root, args):
         if item['options'] == opts and item['spec_sha256'] == digest:
             print('Already queued:', item['id'])
             return
-    if bool(queue) == bool(args.base):
-        raise batch.Stop('give --base for the first item only; later items use the preceding merge')
-    if queue and queue[0]['options']['repo'] != opts['repo']:
+    if args.base:
+        if not all(merged(root, item) for item in queue):
+            raise batch.Stop('give --base for the first item only, or after every item has merged; '
+                             'later items use the preceding merge')
+    elif not queue:
+        raise batch.Stop('give --base for the first item')
+    elif queue[-1]['options']['repo'] != opts['repo']:
         raise batch.Stop('all queued specs must use the same repository')
     # The copied spec and allocated ID become visible together. A lost acknowledgement is safe to retry.
     entry = dict(id=uuid.uuid4().hex[:16], spec=spec, spec_sha256=digest, options=opts)
@@ -85,12 +99,27 @@ def show(root):
         print(item['id'], state, summary.get('until', ''), item['options']['profile'], item['spec_sha256'])
 
 
+def clear(root):
+    entries = items(root)
+    if not entries:
+        print('The queue is empty.')
+        return
+    for item in entries:
+        data = read(root / item['id'] / 'run.json')
+        if data and unfinished(data):
+            raise batch.Stop(f"run {item['id']} is unfinished; resume it until it finishes or needs a person")
+    show(root)
+    path = root / datetime.now(timezone.utc).strftime('queue-%Y%m%dT%H%M%S.%fZ.json')
+    os.replace(root / 'queue.json', path)
+    print('Cleared. Run folders are kept. Old queue:', path)
+
+
 def start(root, item, previous):
     spec = item['spec'].encode()
     if batch.runner.sha256(spec) != item['spec_sha256']:
         raise batch.Stop('queued spec hash mismatch')
     data = dict(item['options'], tries=[], spec_sha256=item['spec_sha256'])
-    if previous:
+    if previous and not data['base']:  # An item with its own base starts again from there.
         merge = previous.latest('merge')
         commit = merge['merge_commit']
         receipt = batch.parse(previous.file('publish', 'publisher.json').read_bytes(), 'invalid previous receipt')
@@ -134,19 +163,34 @@ def fetch_base(run):
         raise batch.Stop('cannot verify previous merge') from None
 
 
+def sent(root):
+    try:
+        return read(root / 'notices.json', [])
+    except batch.Stop:
+        return []  # Losing this costs a repeated notice, never work.
+
+
+def forget(root, prefix):
+    notices = sent(root)
+    kept = [key for key in notices if not key.startswith(prefix)]
+    if kept != notices:
+        save(root / 'notices.json', kept)
+
+
 def notify(root, key, message):
-    path = root / 'notices.json'
-    notices = read(path, [])
+    """Save the key only after delivery. A kill in between repeats the notice; a failure retries on the next tick."""
+    notices = sent(root)
     if key in notices:
         return
-    save(path, [*notices, key])
     print(message, file=sys.stderr)
     try:
-        batch.command('osascript', '-e', 'on run argv', '-e',
-                      'display notification (item 1 of argv) with title "Gas City"', '-e', 'end run',
-                      message, timeout=10, check=False)
+        result = batch.command('osascript', '-e', 'on run argv', '-e',
+                               'display notification (item 1 of argv) with title "Gas City"', '-e', 'end run',
+                               message, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
-        pass
+        return
+    if not result.returncode:
+        save(root / 'notices.json', [*notices, key])
 
 
 def docker_ready(root):
@@ -155,6 +199,7 @@ def docker_ready(root):
         try:
             if not batch.command('docker', 'info', '--format', '{{.ServerVersion}}', timeout=5, check=False).returncode:
                 path.unlink(missing_ok=True)
+                forget(root, 'docker')
                 return True
         except (OSError, subprocess.SubprocessError):
             pass
@@ -167,6 +212,6 @@ def docker_ready(root):
             time.sleep(5)
     failures = read(path, 0) + 1
     save(path, failures)
-    if failures == 3:
-        notify(root, 'docker-' + uuid.uuid4().hex, 'Docker Desktop did not start. Open it, then run factory-run tick.')
+    if failures >= 3:
+        notify(root, 'docker', 'Docker Desktop did not start. Open it, then run factory-run tick.')
     return False

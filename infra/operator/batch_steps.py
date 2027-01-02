@@ -85,12 +85,24 @@ def down(project):
         docker('compose', '-p', project, '-f', 'compose.yaml', 'down')
 
 
-def contain(record):
+def remove_one_shots(record):
+    """A planner, reviewer or quota container holds the login. Never settle a run while one may remain."""
+    if record['step'] in ('fetch-base', 'seed', 'merge', 'sync-fork'):
+        return  # These start no container, and must not wait for Docker.
     # Planner, exporter and lineage run in this process, so their Docker labels all use the recorded PID.
-    for tool in ('planner', 'export', 'lineage', 'publisher', 'review'):
-        ids = docker('ps', '-aq', '--filter', f"label=org.gascity.{tool}.pid={record['pid']}").split()
-        if ids:
-            docker('rm', '-f', *ids)
+    try:
+        for tool in ('planner', 'export', 'lineage', 'publisher', 'review'):
+            ids = docker('ps', '-aq', '--filter', f"label=org.gascity.{tool}.pid={record['pid']}").split()
+            if ids:
+                docker('rm', '-f', *ids)
+    except (NoResult, OSError, subprocess.SubprocessError) as exc:
+        reason = exc if isinstance(exc, NoResult) else type(exc).__name__
+        raise NoResult(f"{record['directory']}: a container that may hold the login could not be removed "
+                       f'({reason}); the next resume or tick tries again') from None
+
+
+def contain(record):
+    remove_one_shots(record)
     if not record.get('waiting_for'):
         stop(record.get('project'))
 
@@ -115,7 +127,7 @@ def seed(run):
 def exclusive(city=None):
     for name in docker('ps', '--format', '{{.Names}}').splitlines():
         if name != city and re.fullmatch(r'gascity-.*-city-1', name):
-            raise Stop(f'factory_unhealthy: {name} already running')
+            raise Pause(f'waiting for {name}, which is already running')
 
 
 def claude_quota(run):
@@ -141,7 +153,7 @@ def claude_quota(run):
     used = week.get('utilization') if isinstance(week, dict) else None
     if type(used) not in (float, int) or not 0 <= used <= 1:
         raise NoResult('Claude weekly usage is missing or unreadable')
-    reserve(run, used * 100, week.get('resetsAt'))
+    reserve(run, round(used * 100, 6), week.get('resetsAt'))
 
 
 def subscription(run, city=None):
@@ -333,9 +345,16 @@ def wait(launch_step, run):
     remaining = 95 * 60
     deadline = monotonic() + remaining
     while True:
-        result = command('docker', 'exec', city, 'pilot-run', 'wait', pilot, '--timeout', f'{min(60, remaining)}s',
-                         timeout=180, check=False)
+        try:
+            result = command('docker', 'exec', city, 'pilot-run', 'wait', pilot, '--timeout', f'{min(60, remaining)}s',
+                             timeout=180, check=False)
+        except subprocess.TimeoutExpired:
+            result = subprocess.CompletedProcess((), 3, b'', b'pilot-run: could not read workflow bead')
         (run.out / 'wait.txt').write_text(f'Run {pilot}: wait exit {result.returncode}\n')
+        if result.returncode == 3 and re.search(rb'pilot-run: (could not read workflow bead|events watch failed)',
+                                                result.stderr):
+            result.returncode = 2  # A failed read says nothing about the batch. Ask again until the deadline.
+            time.sleep(10)
         remaining = int(deadline - monotonic())
         if result.returncode and b'pilot-run: wait interrupted' in result.stderr:
             raise NoResult('wait interrupted')

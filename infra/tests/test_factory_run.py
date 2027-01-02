@@ -1,4 +1,5 @@
 """Exercise the host command with real Git and no Docker, Cursor, or model calls."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -70,6 +71,8 @@ def fake_command():
                 event('registered')
             elif 'limit' in state['tries'][-1]:
                 event('pause-summary' if 'summary' in state else 'pause-' + state['tries'][-1]['outcome'])
+            elif 'billing_stop' in state['tries'][-1]:
+                event('billing-' + state['tries'][-1]['outcome'])
             elif mode == 'kill-completed' and state.get('summary', {}).get('outcome') == 'merged':
                 event('completed')
 
@@ -96,10 +99,11 @@ def fake_command():
         assert spec.read_bytes() == (ROOT / 'benchmark/dev/D1/spec.md').read_bytes()
         check_options(image, login_volume, model)
         event('review')
-        if mode == 'review-limit':
+        if mode in ('review-limit', 'review-overage'):
             from infra.tests.test_planner_runner import claude_stream
             try:
-                batch.haiku.observe_call.get()(claude_stream('error', limits=rejection(), is_error=True), 1)
+                batch.haiku.observe_call.get()(claude_stream('error', limits=rejection(), is_error=True,
+                                                             paid=mode == 'review-overage'), 1)
             except Exception:  # The reviewer translates unexpected exceptions into internal_error.
                 return dict(outcome='no_result', reason='internal_error')
         if mode in ('SIGHUP', 'SIGTERM'):
@@ -238,6 +242,7 @@ def fake_command():
         if mode in ('plan-limit', 'plan-paid'):
             from infra.tests.test_planner_runner import claude_stream
             data = claude_stream('NOT_FOR_LOGS', limits=rejection(), paid=mode == 'plan-paid', is_error=True)
+            (home / 'login-container').write_text(str(os.getpid()))  # Killed, or docker rm failed.
             batch.haiku.observe_call.get()(data, 1)
             (out / 'planner-run.json').write_text(json.dumps(dict(profile, outcome='refused', reason='provider_error')))
             return 2
@@ -253,7 +258,7 @@ def fake_command():
 
     def rejection():
         return dict(status='rejected', rateLimitType='five_hour', resetsAt=int(time.time()) + 600,
-                    isUsingOverage=False, overageStatus='allowed' if mode == 'plan-paid' else 'rejected',
+                    isUsingOverage=False, overageStatus='allowed' if mode in ('plan-paid', 'review-overage') else 'rejected',
                     detail='NOT_FOR_LOGS')
 
     def quota(command, name, stdout, stderr, timeout):
@@ -267,6 +272,8 @@ def fake_command():
         high = mode == 'weekly' or (mode == 'weekly-launch' and running.exists())
         limits = {'using-overage': dict(isUsingOverage=True), 'rejected': dict(status='rejected'),
                   'missing-week': dict(unifiedWindows={})}.get(mode)
+        if mode == 'exactly-29':
+            limits = dict(unifiedWindows=dict(seven_day=dict(utilization=0.29, resetsAt=int(time.time()) + 600)))
         if high:
             limits = dict(unifiedWindows=dict(seven_day=dict(utilization=0.85, resetsAt=int(time.time()) + 600)))
         if mode in ('limit', 'limit-launch', 'success-rejected', 'held-on-wake') and (mode != 'limit-launch' or running.exists()):
@@ -296,7 +303,7 @@ def fake_command():
 
         if args[0] == 'osascript':
             event('notify')
-            return reply()
+            return reply(code=int('NOTIFY_FAILS' in os.environ))
         if args[0] == 'open':
             assert args == ['open', '-g', '-a', 'Docker']
             event('open')
@@ -343,7 +350,8 @@ def fake_command():
         if args[0] == 'ps':
             if '--filter' in args:
                 event('filter', args[-1])
-                return reply()
+                left = home / 'login-container'
+                return reply('login-1' if left.exists() and args[-1].endswith('planner.pid=' + left.read_text()) else '')
             return reply('gascity-dev-other-city-1' if mode == 'busy' else running.read_text() if running.exists() else '')
         if args[0] == 'volume':
             return reply(batch.LOGIN_VOLUME)
@@ -373,6 +381,12 @@ def fake_command():
         if args[0] == 'stop':
             event('stop', args[-1])
             running.unlink(missing_ok=True)
+            return reply()
+        if args == ['rm', '-f', 'login-1']:
+            if 'RM_FAILS' in os.environ:
+                return reply(code=1)
+            (home / 'login-container').unlink()
+            event('login-removed')
             return reply()
         if args[0] == 'rm':
             assert args[1:] == ['-f', 'fake-review']
@@ -408,6 +422,16 @@ def fake_command():
             if action == 'wait':
                 assert args[-1].endswith('s') and 0 < int(args[-1][:-1]) <= 60
                 event('wait')
+                if mode == 'unreadable' or (home / 'calls').read_text().count('wait ') == 1:
+                    if mode == 'slow-read':
+                        raise subprocess.TimeoutExpired(args, 180)
+                    if mode in ('failed-read', 'failed-events', 'damaged', 'unreadable'):
+                        return subprocess.CompletedProcess(args, 3, b'', {
+                            'failed-events': b'pilot-run: events watch failed: timeout',
+                            'damaged': b'pilot-run: malformed events cursor for run-1234'}.get(
+                            mode, b'pilot-run: could not read workflow bead w1'))
+                    if mode in ('failed-guard', 'open-hold'):
+                        return reply(code=2)
                 if 'batch-limit' in mode or mode in ('batch-hold', 'poll-twice', 'stale-hold', 'mixed-hold'):
                     if mode != 'poll-twice' or (home / 'calls').read_text().count('wait ') < 2:
                         return reply(code=2)
@@ -419,7 +443,7 @@ def fake_command():
                     return subprocess.CompletedProcess(args, 3, b'', b'pilot-run: wait interrupted')
                 if mode == 'timeout-guard':
                     return reply(code=2)
-                if mode in ('fail', 'fail-report', 'fail-killed-report'):
+                if mode in ('fail', 'fail-report', 'fail-killed-report', 'fail-signal-report'):
                     return reply('Run run-1234: fail (workflow w1)', 1)
                 return reply('Run run-1234: pass (workflow w1)')
             if action == 'report':
@@ -428,6 +452,8 @@ def fake_command():
                     return reply('B1 green attempt 1: no verdict, 1 launch\nNOT_FOR_LOGS\n')
                 if mode == 'fail-report':
                     raise subprocess.TimeoutExpired(args, 120)
+                if mode == 'fail-signal-report':
+                    signal.raise_signal(signal.SIGTERM)
                 if mode == 'fail-killed-report':
                     os.kill(os.getpid(), signal.SIGKILL)
                 return reply('B1 green attempt 2: quality (bad test)\nAccepted 1 of 2 stages')
@@ -458,7 +484,11 @@ def fake_command():
             assert args[-2].endswith('/' + profile['provider'] + '-guard')
             if mode == 'timeout-guard' and (home / 'snapshot').exists():
                 return reply(code=1)
-            held = mode in ('held', 'held-on-wake') and (home / 'snapshot').exists()
+            polled = (home / 'calls').read_text().count('wait ') if (home / 'calls').exists() else 0
+            if mode == 'failed-guard' and polled == 1:
+                return reply(code=1)
+            held = (mode == 'open-hold' and polled == 1
+                    or mode in ('held', 'held-on-wake') and (home / 'snapshot').exists())
             return reply(dict(guard='hold' if held or mode == 'prehold' else 'clear'))
         if 'mktemp' in args[-1]:
             return reply('/factory/pilot-runs/.seed-12345678')
@@ -584,8 +614,7 @@ class FactoryRunTests(unittest.TestCase):
                 self.command(merge=True, resume=start != 'new')
                 self.assertTrue(self.data['publish'] and self.data['merge'])
                 self.assertEqual([t['step'] for t in self.tries[-3:]], ['publish', 'merge', 'sync-fork'])
-                self.assertEqual(self.calls[-4:], ['usage ' if start == 'open_pr' else 'publish ',
-                                                    'read-pr ', 'merge ', 'sync-fork '])
+                self.assertEqual(self.calls[-4:], ['publish ', 'read-pr ', 'merge ', 'sync-fork '])
                 summary = self.data['summary']
                 self.assertEqual((summary['outcome'], summary['url'], summary['merge_commit'], summary['candidate']),
                                  ('merged', URL, 'e' * 40, '9' * 40))
@@ -681,11 +710,11 @@ class FactoryRunTests(unittest.TestCase):
             self.command('checks-pending', resume=True, merge=True, status=75)
             summary = self.data['summary']
             self.assertEqual((summary['outcome'], summary['reason'], summary['url']), ('paused', 'checks_pending', URL))
-        self.assertEqual(self.calls[start:], ['usage ', 'read-pr '] * 2)
+        self.assertEqual(self.calls[start:], ['read-pr '] * 2)
         self.command(resume=True)
         self.assertEqual(self.data['summary']['outcome'], 'merged')
         self.assertEqual([t for t in self.tries if t['step'] == 'publish'], [published])
-        self.assertEqual(self.calls[start + 4:], ['usage ', 'read-pr ', 'merge ', 'sync-fork '])
+        self.assertEqual(self.calls[start + 2:], ['read-pr ', 'merge ', 'sync-fork '])
 
     def test_merge_unverified_records_commit_and_stops_before_sync(self):
         self.prepare()
@@ -753,6 +782,164 @@ class FactoryRunTests(unittest.TestCase):
                 self.advance()
                 self.command(resume=True)
                 self.assertEqual(self.data['summary']['outcome'], 'ready to publish')
+
+    def test_every_model_step_checks_the_subscription_first(self):
+        self.haiku()
+        self.command('fix')
+        steps = [c.split()[0] for c in self.calls if c.split()[0] in
+                 ('quota', 'plan', 'launch', 'review', 'fix-plan', 'recheck')]
+        self.assertEqual(steps[::2], ['quota'] * 6)
+        self.assertEqual(steps[1::2], ['plan', 'launch', 'review', 'fix-plan', 'launch', 'recheck'])
+
+    def test_finished_batch_survives_wake_with_quota_spent_or_billing_changed(self):
+        for mode in ('limit', 'weekly', 'paid'):
+            with self.subTest(mode=mode):
+                self.haiku()
+                self.reserve()
+                self.command('remote-interrupt', status=1)
+                self.command(mode, resume=True, status=1 if mode == 'paid' else 75)
+                # The review needs the model, so the check stops it there. The batch is already collected.
+                self.assertEqual([(t['step'], t['outcome']) for t in self.tries[2:]],
+                                 [('launch', 'pass'), ('wait', 'no_result'), ('wait', 'pass'), ('collect', 'pass'),
+                                  ('review', 'fail' if mode == 'paid' else 'paused')])
+                self.assertNotIn('review ', self.calls)
+                if mode != 'paid':
+                    self.advance()
+                    self.command(resume=True)
+                    self.assertEqual(sum(c.startswith('launch ') for c in self.calls), 1)
+
+    def test_lost_merge_reply_and_fork_sync_finish_without_quota_or_billing(self):
+        for haiku, mode in ((False, 'paid'), (True, 'paid'), (True, 'limit')):
+            for first in ('lost-response', 'fork-failure'):
+                with self.subTest(haiku=haiku, mode=mode, first=first):
+                    self.haiku() if haiku else self.prepare()
+                    self.command(first, merge=True, status=1)
+                    checks = self.calls.count('quota ') + self.calls.count('usage ')
+                    self.command(mode, resume=True)
+                    self.assertEqual(self.data['summary']['outcome'], 'merged')
+                    self.assertEqual(self.data['summary']['merge_commit'], 'e' * 40)
+                    self.assertEqual(self.calls.count('merge '), 1)
+                    self.assertEqual(self.calls.count('quota ') + self.calls.count('usage '), checks)
+
+    def test_login_container_goes_before_a_limit_or_billing_stop_settles(self):
+        for mode, kill, outcome in (('plan-limit', 'pause-running', 'paused'), ('plan-limit', 'pause-paused', 'paused'),
+                                    ('plan-paid', 'billing-running', 'fail'), ('plan-paid', 'billing-fail', 'fail')):
+            for how in ('kill', 'failed rm'):
+                with self.subTest(mode=mode, kill=kill, how=how):
+                    self.haiku()
+                    if how == 'kill':
+                        self.env['KILL_AT'] = kill
+                        self.command(mode, status=-signal.SIGKILL)
+                        del self.env['KILL_AT']
+                    self.env['RM_FAILS'] = '1'
+                    for resume in ((True, True) if how == 'kill' else (False, True)):
+                        self.assertIn('may hold the login could not be removed', self.command(mode, resume=resume, status=1))
+                        self.assertNotIn('summary', self.data)
+                        self.assertTrue((self.home / 'login-container').exists())
+                    del self.env['RM_FAILS']
+                    self.command(resume=True, status=75 if outcome == 'paused' else 1)
+                    self.assertFalse((self.home / 'login-container').exists())
+                    self.assertEqual(self.data['summary']['outcome'], outcome)
+                    self.assertIn('overage' if outcome == 'fail' else 'refusal', self.data['summary']['reason'])
+                    self.assertEqual(self.calls.count('plan '), 1)
+
+    def test_login_container_is_removed_when_the_pause_is_already_due(self):
+        self.haiku()
+        self.env['KILL_AT'] = 'pause-paused'
+        self.command('plan-limit', status=-signal.SIGKILL)
+        del self.env['KILL_AT']
+        self.advance()
+        self.command(resume=True)
+        self.assertLess(self.calls.index('login-removed '), len(self.calls) - 1 - self.calls[::-1].index('plan '))
+
+    def test_overage_hidden_by_the_reviewer_is_still_final(self):
+        self.haiku()
+        self.assertIn('overage', self.command('review-overage', status=1))
+        self.assertEqual(self.tries[-1]['outcome'], 'fail')
+        self.assertIn('overage', self.command(resume=True, status=1))
+        self.assertEqual(self.calls.count('review '), 1)
+
+    def test_reserve_pause_stays_idle_until_reset_or_a_higher_setting(self):
+        for change, wakes in (('{"claude":85}', False), ('{"claude":84}', False), ('{"claude":86}', True), ('{}', True)):
+            with self.subTest(change=change):
+                self.haiku()
+                self.reserve()
+                self.command('weekly', status=75)
+                calls = self.calls
+                self.reserve(change)
+                self.command(resume=True, status=0 if wakes else 75)
+                self.assertEqual(self.calls == calls, not wakes)
+
+    def test_reserve_at_the_exact_percentage_pauses_and_stays_paused(self):
+        self.haiku()
+        self.reserve('{"claude":29}')
+        self.command('exactly-29', status=75)
+        self.assertEqual(self.tries[-1]['limit']['record']['usedPercent'], 29)
+        calls = self.calls
+        self.command(resume=True, status=75)
+        self.assertEqual(calls, self.calls)
+
+    def test_another_factory_pauses_the_run_without_spending_a_try(self):
+        self.prepare()
+        for resume in (False, True, True):
+            self.assertIn('waiting for gascity-dev-other-city-1', self.command('busy', resume=resume, status=75))
+            self.assertEqual(self.data['summary']['outcome'], 'paused')
+        self.assertNotIn('plan ', self.calls)
+        self.command(resume=True)
+        self.assertEqual([t['outcome'] for t in self.tries if t['step'] == 'plan'], ['paused'] * 3 + ['pass'])
+
+    def test_factory_starting_while_ours_starts_or_collects_loses_no_work(self):
+        for kill, mode in (('haiku-up', 'busy'), ('kill-export', 'busy')):
+            with self.subTest(kill=kill):
+                self.haiku()
+                self.command(kill if kill.startswith('kill') else 'kill-' + kill, status=-signal.SIGKILL)
+                self.command(mode, resume=True, status=75)
+                self.assertFalse((self.home / 'city').exists())
+                self.command(resume=True)
+                self.assertEqual(sum(c.startswith('launch ') for c in self.calls), 1)
+
+    def test_failed_read_while_polling_asks_again(self):
+        for mode in ('slow-read', 'failed-read', 'failed-events', 'failed-guard'):
+            with self.subTest(mode=mode):
+                self.prepare()
+                self.command(mode)
+                self.assertEqual(self.calls.count('wait '), 2)
+                self.assertEqual([t['outcome'] for t in self.tries if t['step'] == 'wait'], ['pass'])
+        for mode, reason in (('damaged', 'batch_failed'), ('open-hold', 'guard_held')):
+            with self.subTest(mode=mode):
+                self.prepare()
+                self.assertIn(reason, self.command(mode, status=1))
+                self.assertEqual(self.calls.count('wait '), 1)
+                self.assertEqual(self.tries[-1]['outcome'], 'fail')
+
+    def test_reads_that_keep_failing_end_at_the_batch_deadline(self):
+        self.prepare()
+        self.env['POLL_SECONDS'] = '1900'
+        self.assertIn('batch_timeout', self.command('unreadable', status=1))
+        self.assertEqual(self.calls.count('wait '), 3)
+        self.assertEqual(self.tries[-1]['outcome'], 'fail')
+
+    def test_signal_during_diagnostics_keeps_the_recorded_failure(self):
+        self.prepare()
+        self.assertIn('batch_failed', self.command('fail-signal-report', status=1))
+        self.assertEqual((self.tries[-1]['step'], self.tries[-1]['outcome']), ('wait', 'fail'))
+        self.assertFalse((self.home / 'city').exists())
+        self.command(resume=True, status=1)
+        self.assertEqual(self.calls.count('wait '), 1)
+
+    def test_checks_pending_for_an_hour_needs_a_person_who_can_still_resume(self):
+        self.prepare()
+        self.command('checks-pending', merge=True, status=75)
+        self.tries[-1]['start'] = (datetime.now(timezone.utc) - timedelta(minutes=59)).isoformat()
+        (self.directory / 'run.json').write_text(json.dumps(self.data))
+        self.command('checks-pending', resume=True, status=75)
+        self.tries[-2]['start'] = (datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat()
+        (self.directory / 'run.json').write_text(json.dumps(self.data))
+        self.command('checks-pending', resume=True, status=1)
+        self.assertEqual(self.data['summary']['outcome'], 'needs_person')
+        self.assertEqual(self.data['summary']['url'], URL)
+        self.command(resume=True)
+        self.assertEqual(self.data['summary']['outcome'], 'merged')
 
     def test_repeated_limit_needs_person_only_without_progress(self):
         self.haiku()
@@ -974,7 +1161,7 @@ class FactoryRunTests(unittest.TestCase):
         self.assertEqual(len(set(x for x in self.calls if x.startswith('launch '))), 2)
         self.assertEqual(self.calls.count('collect '), 1)
 
-    def test_wake_probe_cannot_explain_existing_guard_hold(self):
+    def test_wake_never_explains_an_existing_guard_hold(self):
         self.haiku()
         self.command('kill-wait', status=-signal.SIGKILL)
         self.assertIn('guard_held', self.command('held-on-wake', resume=True, status=1))
@@ -1059,7 +1246,7 @@ class FactoryRunTests(unittest.TestCase):
                              ('prehold', 'guard_held'), ('wrong-beads', 'chain_mismatch'),
                              ('lineage', 'green_failed'), ('blocked', 'Which records?'), ('paid', 'pay-as-you-go'),
                              ('paid-launch', 'pay-as-you-go'), ('paid-review', 'pay-as-you-go'),
-                             ('image', 'factory_unhealthy'), ('busy', 'factory_unhealthy')]:
+                             ('image', 'factory_unhealthy')]:
             with self.subTest(mode=mode):
                 self.prepare()
                 self.assertIn(reason, self.command(mode, status=1))
@@ -1069,7 +1256,7 @@ class FactoryRunTests(unittest.TestCase):
                 self.assertFalse((self.home / 'running').exists())
                 if mode == 'paid-review':
                     self.assertNotIn('review ', self.calls)
-                if mode in ('paid', 'busy'):
+                if mode == 'paid':
                     self.assertNotIn('plan ', self.calls)
                 if mode in ('paid-launch', 'image', 'prehold'):
                     self.assertFalse(any(x.startswith('launch ') for x in self.calls))

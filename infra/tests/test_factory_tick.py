@@ -1,7 +1,9 @@
 """A real host lock and SIGKILL across ticks. Git fetches only from a throwaway local remote."""
+import fcntl
 import json
 import plistlib
 from pathlib import Path
+import runpy
 import signal
 import subprocess
 import sys
@@ -43,7 +45,8 @@ class TickTests(unittest.TestCase):
         job = plistlib.loads(data.replace(b'/ABSOLUTE/HOME', b'/Users/operator'))
         self.assertTrue(job['RunAtLoad'])
         self.assertEqual(job['StartInterval'], 300)
-        executable, _, script, action = job['ProgramArguments']
+        awake, idle, executable, _, script, action = job['ProgramArguments']
+        self.assertEqual((awake, idle), ('/usr/bin/caffeinate', '-i'))  # No idle sleep in the middle of a batch.
         self.assertEqual(action, 'tick')
         self.assertEqual(script, job['WorkingDirectory'] + '/infra/operator/factory-run')
         paths = job['EnvironmentVariables']['PATH'].split(':')
@@ -193,16 +196,226 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.events().count('notify '), 1)
         self.assertNotIn('plan ', self.events())
 
-    def test_docker_down_on_wake_preserves_due_run_and_checks_billing_before_merge(self):
+    def test_docker_down_on_wake_preserves_due_run_and_merge_ignores_billing(self):
         self.invoke(*self.first)
         self.invoke('tick', mode='checks-pending', status=75)
         before = self.run_state()
         self.invoke('tick', mode='docker-down', status=75)
         self.assertEqual(self.run_state(), before)
-        self.invoke('tick', mode='paid', status=1)
-        self.assertIn('pay-as-you-go', self.run_state()['summary']['reason'])
-        self.assertEqual(self.events().count('read-pr '), 1)
-        self.assertNotIn('merge ', self.events())
+        self.invoke('tick', mode='paid')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+        self.assertEqual(self.events().count('read-pr '), 2)
+
+    def standalone(self):
+        path, = (p for p in self.root.glob('*/run.json') if p.parent.name not in [item['id'] for item in self.queue()])
+        return path, json.loads(path.read_bytes())
+
+    def test_queue_waits_for_an_unfinished_standalone_run(self):
+        for haiku, mode, status in ((True, 'plan-limit', 75), (False, 'interrupt-wait', 1)):
+            with self.subTest(mode=mode):
+                self.setUp()
+                if haiku:
+                    self.env['TEST_HAIKU'] = '1'
+                    self.new += ['--profile', 'haiku-pilot-v1']
+                self.invoke(*self.new, '--merge', mode=mode, status=status)
+                self.invoke(*self.first, *self.new[7:])
+                for _ in range(2):
+                    self.assertIn('Queue waits for run', self.invoke('tick'))
+                self.assertFalse((self.root / self.queue()[0]['id']).exists())
+                path, _ = self.standalone()
+                self.advance()
+                self.invoke(*(['tick'] if haiku else ['resume', path.parent.name]))
+                self.assertEqual(self.standalone()[1]['summary']['outcome'], 'merged')
+                (self.home / 'merged').unlink()  # The fake host has one PR.
+                (self.home / 'pr').unlink()
+                self.invoke('tick')
+                self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_started_queue_item_also_waits_for_a_standalone_run(self):
+        self.env['TEST_HAIKU'] = '1'
+        haiku = ['--profile', 'haiku-pilot-v1']
+        self.invoke(*self.first, *haiku)
+        self.invoke('tick', mode='plan-limit', status=75)
+        self.advance(300)
+        self.invoke(*self.new, *haiku, mode='plan-limit', status=75)
+        self.advance(400)  # Only the queue item's pause is over.
+        self.assertIn('Queue waits for run', self.invoke('tick'))
+        self.assertEqual(self.run_state()['summary']['outcome'], 'paused')
+
+    def test_finished_or_failed_standalone_run_does_not_hold_the_queue(self):
+        self.invoke(*self.new, mode='blocked', status=1)
+        self.invoke(*self.first)
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_runs_from_before_tick_are_left_alone(self):
+        self.invoke(*self.new, mode='kill-plan', status=-signal.SIGKILL)
+        path, = self.root.glob('*/run.json')
+        data = json.loads(path.read_bytes())
+        del data['automatic']
+        path.write_text(json.dumps(data))
+        before = self.events()
+        self.invoke('tick')
+        self.assertEqual(self.events(), before)
+
+    def test_queue_item_waits_for_another_factory_with_one_notice(self):
+        self.invoke(*self.first)
+        for _ in range(3):
+            self.invoke('tick', mode='busy', status=75)
+        self.assertEqual(self.events().count('notify '), 1)
+        self.assertEqual(self.run_state()['summary']['outcome'], 'paused')
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_standalone_run_waiting_for_a_queue_items_factory_lets_it_finish(self):
+        self.invoke(*self.first)
+        self.invoke('tick', mode='interrupt-wait', status=1)
+        self.assertIn('waiting for gascity-frun-', self.invoke(*self.new, status=75))
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+        self.invoke('tick')
+        self.assertEqual(self.standalone()[1]['summary']['outcome'], 'ready to publish')
+
+    def test_clear_drops_a_failed_queue_and_accepts_a_new_base(self):
+        self.assertIn('empty', self.invoke('queue', 'clear'))
+        self.invoke(*self.first)
+        self.invoke(*self.second)
+        self.invoke('tick', mode='blocked', status=1)
+        old, saved = self.queue(), (self.root / 'queue.json').read_bytes()
+        self.assertIn('--base', self.invoke(*self.first[:-1], '--profile', 'haiku-pilot-v1', status=1))
+        said = self.invoke('queue', 'clear')
+        for item in old:
+            self.assertIn(item['id'], said)
+        self.assertFalse((self.root / 'queue.json').exists())
+        kept, = self.root.glob('queue-2*.json')
+        self.assertEqual(kept.read_bytes(), saved)
+        self.assertTrue((self.root / old[0]['id'] / 'run.json').exists())
+        self.invoke(*self.first)
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_clear_refuses_while_a_run_is_active_or_unfinished(self):
+        self.invoke(*self.first)
+        with subprocess.Popen([sys.executable, '-IBc', host.FAKE_COMMAND, 'tick'], cwd=host.ROOT,
+                              env=dict(self.env, SCENARIO='hold-tick'), text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as active:
+            try:
+                self.assertEqual(active.stdout.readline(), 'locked\n')
+                self.assertIn('active', self.invoke('queue', 'clear', status=1))
+            finally:
+                active.communicate('continue\n', timeout=15)
+        self.setUp()
+        self.invoke(*self.first)
+        self.invoke('tick', mode='interrupt-wait', status=1)
+        self.assertIn('unfinished', self.invoke('queue', 'clear', status=1))
+        self.assertEqual(len(self.queue()), 1)
+        # An add in progress also holds it off.
+        self.invoke('resume', self.queue()[0]['id'])
+        with (self.root / 'queue.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                subprocess.run([sys.executable, '-IBc', host.FAKE_COMMAND, 'queue', 'clear'], cwd=host.ROOT,
+                               env=dict(self.env, SCENARIO=''), capture_output=True, timeout=3)
+        self.assertEqual(len(self.queue()), 1)
+
+    def test_merged_queue_accepts_a_new_base_without_clearing(self):
+        self.invoke(*self.first)
+        self.invoke('tick')
+        (self.home / 'merged').unlink()
+        (self.home / 'pr').unlink()
+        self.git('-c', 'user.name=Tester', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'x')
+        base = self.git('rev-parse', 'HEAD')
+        (self.home / 'base').write_text(base)
+        again = [base if arg == self.new[-1] else arg for arg in self.first]
+        self.invoke(*again)
+        self.assertIn('--base', self.invoke(*again[:-2], base[::-1], '--merge', status=1))  # One is now unmerged.
+        self.invoke('tick')
+        self.assertEqual(self.run_state(1)['base'], base)
+        self.assertNotIn('parent', self.run_state(1))
+        self.assertEqual(self.run_state(1)['summary']['outcome'], 'merged')
+
+    def test_checks_pending_for_an_hour_notifies_once_and_stops_retrying(self):
+        self.invoke(*self.first)
+        self.invoke('tick', mode='checks-pending', status=75)
+        self.assertNotIn('notify ', self.events())
+        path = self.root / self.queue()[0]['id'] / 'run.json'
+        data = self.run_state()
+        data['tries'][-1]['start'] = '2026-01-01T00:00:00+00:00'
+        path.write_text(json.dumps(data))
+        self.invoke('tick', mode='checks-pending', status=1)
+        calls = self.events()
+        self.assertEqual(calls.count('notify '), 1)
+        self.invoke('tick', mode='checks-pending')
+        self.assertEqual(self.events(), calls)
+        self.invoke('resume', self.queue()[0]['id'])
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_tick_error_shows_its_reason_and_notifies_once_per_incident(self):
+        bad = self.root / 'stop-percent.json'
+        self.invoke('tick')
+        for count in (1, 2):
+            bad.write_text('[]')
+            for _ in range(2):
+                self.assertIn('expected an object of stop percentages', self.invoke('tick', status=1))
+            self.assertEqual(self.events().count('notify '), count)
+            bad.unlink()
+            self.invoke('tick')
+        bad.write_text('[]')
+        self.invoke('tick', status=1)
+        bad.unlink()
+        (self.root / 'queue.json').write_text('[null]')  # A different error before any recovery.
+        self.assertIn('invalid queue.json', self.invoke('tick', status=1))
+        self.assertEqual(self.events().count('notify '), 4)
+
+    def test_unexpected_tick_error_names_its_place_without_secrets(self):
+        self.invoke(*self.first)
+        item, = self.queue()
+        item['options']['repo'] = None
+        del item['spec']
+        (self.root / 'queue.json').write_text(json.dumps([item]))
+        for _ in range(2):
+            said = self.invoke('tick', status=1)
+            self.assertRegex(said, r"KeyError at factory_queue\.py:\d+: 'spec'")
+        self.assertEqual(self.events().count('notify '), 1)
+        secret = runpy.run_path(str(host.ROOT / 'infra/operator/factory-run'))['SECRET']
+        text = secret.sub('[masked]', 'x sk-ant-oat01-a_b-c ghp_abc1 github_pat_a1_b2 someone@example.invalid y')
+        self.assertEqual(text, 'x [masked] [masked] [masked] [masked] y')
+
+    def test_undelivered_notices_are_retried(self):
+        self.env['NOTIFY_FAILS'] = '1'
+        self.invoke(*self.first)
+        self.invoke('tick', mode='blocked', status=1)
+        self.invoke('tick')
+        self.assertEqual(self.events().count('notify '), 2)
+        del self.env['NOTIFY_FAILS']
+        self.invoke('tick')
+        self.invoke('tick')
+        self.assertEqual(self.events().count('notify '), 3)
+
+    def test_docker_notice_survives_a_kill_and_returns_after_recovery(self):
+        self.invoke(*self.first)
+        (self.root / 'docker-failures.json').write_text('3')  # Killed after saving the count, before the notice.
+        for _ in range(2):
+            self.invoke('tick', mode='docker-down', status=75)
+        self.assertEqual(self.events().count('notify '), 1)
+        self.invoke('tick', mode='checks-pending', status=75)
+        for _ in range(4):
+            self.invoke('tick', mode='docker-down', status=75)
+        self.assertEqual(self.events().count('notify '), 2)
+
+    def test_failed_login_removal_is_retried_by_tick(self):
+        self.env.update(TEST_HAIKU='1', RM_FAILS='1')
+        self.invoke(*self.first, '--profile', 'haiku-pilot-v1')
+        for _ in range(2):
+            self.assertIn('could not be removed', self.invoke('tick', mode='plan-paid', status=1))
+        self.assertEqual(self.events().count('notify '), 1)
+        self.assertNotIn('summary', self.run_state())
+        del self.env['RM_FAILS']
+        self.invoke('tick', status=1)
+        self.assertEqual(self.run_state()['summary']['outcome'], 'fail')
+        self.assertIn('overage', self.run_state()['summary']['reason'])
+        self.assertFalse((self.home / 'login-container').exists())
+        self.assertEqual(self.events().count('plan '), 1)
 
     def test_interrupted_merge_needs_one_notice_and_manual_readback(self):
         self.invoke(*self.first)
