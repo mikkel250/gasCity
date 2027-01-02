@@ -138,6 +138,7 @@ if __name__ == '__main__':
                         '-addext', 'subjectAltName=DNS:chatgpt.com', '-addext', 'basicConstraints=critical,CA:FALSE',
                         '-keyout', KEY, '-out', CERTIFICATE], check=True, capture_output=True)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(CERTIFICATE, KEY)
         with (ThreadingHTTPServer(('127.0.0.1', 443), Stub) as server,
               socketserver.ThreadingTCPServer(('127.0.0.1', 8801), Elsewhere) as elsewhere):
