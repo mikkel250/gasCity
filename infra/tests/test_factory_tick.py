@@ -1,5 +1,4 @@
 """A real host lock and SIGKILL across ticks. Git fetches only from a throwaway local remote."""
-import fcntl
 import json
 import plistlib
 from pathlib import Path
@@ -57,11 +56,18 @@ class TickTests(unittest.TestCase):
         self.invoke('tick')
         self.assertEqual(self.events(), [])
         self.invoke(*self.first)
-        with (self.root / 'lock').open('a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.invoke('tick')
-            self.assertIn('active', self.invoke(*self.new, status=1))
-        self.assertEqual(self.events(), ['queued '])
+        with subprocess.Popen([sys.executable, '-IBc', host.FAKE_COMMAND, 'tick'], cwd=host.ROOT,
+                              env=dict(self.env, SCENARIO='hold-tick'), text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as active:
+            try:
+                self.assertEqual(active.stdout.readline(), 'locked\n')
+                self.invoke('tick')
+                self.assertIn('active', self.invoke(*self.new, status=1))
+                self.assertEqual(self.events(), ['queued ', 'info '])
+            finally:
+                _, errors = active.communicate('continue\n', timeout=15)
+            self.assertEqual(active.returncode, 0, errors)
+        self.assertEqual(self.events().count('merge '), 1)
 
     def test_docker_down_no_try_then_wake(self):
         self.invoke(*self.first)
@@ -185,6 +191,43 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.events().count('notify '), 1)
         self.assertNotIn('plan ', self.events())
 
+    def test_docker_down_on_wake_preserves_due_run_and_checks_billing_before_merge(self):
+        self.invoke(*self.first)
+        self.invoke('tick', mode='checks-pending', status=75)
+        before = self.run_state()
+        self.invoke('tick', mode='docker-down', status=75)
+        self.assertEqual(self.run_state(), before)
+        self.invoke('tick', mode='paid', status=1)
+        self.assertIn('pay-as-you-go', self.run_state()['summary']['reason'])
+        self.assertEqual(self.events().count('read-pr '), 1)
+        self.assertNotIn('merge ', self.events())
+
+    def test_interrupted_merge_needs_one_notice_and_manual_readback(self):
+        self.invoke(*self.first)
+        self.invoke('tick', mode='lost-response', status=1)
+        self.assertEqual(self.events().count('notify '), 1)
+        self.invoke('tick')
+        self.assertEqual(self.events().count('notify '), 1)
+        self.invoke('resume', self.queue()[0]['id'])
+        self.assertEqual(self.events().count('merge '), 1)
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_kill_on_planner_pause_honors_until_and_does_not_spend_try(self):
+        self.env.update(TEST_HAIKU='1', KILL_AT='pause-running')
+        self.invoke(*self.first, '--profile', 'haiku-pilot-v1')
+        self.invoke('tick', mode='plan-limit', status=-signal.SIGKILL)
+        del self.env['KILL_AT']
+        self.invoke('tick', status=75)
+        self.assertEqual(self.run_state()['summary']['until'], '2027-01-02T00:10:00Z')
+        before = self.events()
+        self.advance(599)
+        self.invoke('tick')
+        self.assertEqual(self.events(), before)
+        self.advance(1)
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+        self.assertEqual([t['outcome'] for t in self.run_state()['tries'] if t['step'] == 'plan'], ['paused', 'pass'])
+
     def test_kill_before_pause_cleanup_settles_then_idle_until_due(self):
         self.env['TEST_HAIKU'] = '1'
         self.invoke(*self.first, '--profile', 'haiku-pilot-v1')
@@ -199,7 +242,7 @@ class TickTests(unittest.TestCase):
         self.assertEqual(calls, self.events())
 
     def test_kill_at_each_pause_transition_preserves_limit_and_relaunches_once(self):
-        for point in ('pause-running', 'report', 'pause-paused', 'down'):
+        for point in ('pause-running', 'worker-log', 'report', 'pause-paused', 'down', 'pause-summary'):
             with self.subTest(point=point):
                 self.setUp()
                 self.env['TEST_HAIKU'] = '1'

@@ -190,22 +190,17 @@ class Run:
 
     def stopped(self, record, reason):
         print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
-        if record['outcome'] == 'paused':
-            # Publish the summary only after cleanup: an interrupted pause is still due for cleanup.
-            batch.down(record.get('project'))
-        self.summary('needs_person' if reason.startswith('needs_person') else record['outcome'], reason)
-        if record['outcome'] == 'paused':
-            return 1 if reason.startswith('needs_person') else 75
-        if record['step'] == 'merge':
-            return 1
-        retry = record['outcome'] == 'no_result' and not reason.startswith('needs_person')
+        needs_person = reason.startswith('needs_person')
+        retry = record['outcome'] == 'no_result' and not needs_person
         if retry and record.get('waiting_for'):
             print('Leaving the factory running; resume to wait again.', file=sys.stderr)
         elif retry and record['step'] in ('collect', 'fix-collect'):
             batch.stop(record.get('project'))
         else:
             batch.down(record.get('project'))
-        return 1
+        # A summary makes the run idle. Publish it only after cleanup, which can itself be interrupted.
+        self.summary('needs_person' if needs_person else record['outcome'], reason)
+        return 75 if record['outcome'] == 'paused' and not needs_person else 1
 
     def recover(self):
         last = self.tries[-1]
@@ -495,10 +490,14 @@ def new(args):
 
 def needs_person(path, data, queued):
     outcome = data.get('summary', {}).get('outcome')
-    if outcome in ('fail', 'needs_person') or (queued and outcome in ('open_pr', 'ready to publish')):
-        queue.notify(ROOT, path.name + ':' + outcome, f'Run {path.name}: {outcome}. Check run.json before continuing.')
-        return True
-    return False
+    if outcome == 'no_result' and (not queued or data['tries'][-1]['step'] == 'merge'):
+        message = 'interrupted. Check run.json and resume.'
+    elif outcome in ('fail', 'needs_person') or (queued and outcome in ('open_pr', 'ready to publish')):
+        message = f'{outcome}. Check run.json before continuing.'
+    else:
+        return False
+    queue.notify(ROOT, path.name + ':' + outcome, f'Run {path.name}: {message}')
+    return True
 
 
 def due(path, data, queued, stops):
@@ -506,9 +505,6 @@ def due(path, data, queued, stops):
         return False
     outcome = data.get('summary', {}).get('outcome')
     if outcome in ('merged', 'open_pr', 'ready to publish'):
-        return False
-    if outcome == 'no_result' and (not queued or data['tries'][-1]['step'] == 'merge'):
-        queue.notify(ROOT, path.name + ':no_result', f'Run {path.name}: interrupted. Check run.json and resume.')
         return False
     if not data['tries']:
         return True

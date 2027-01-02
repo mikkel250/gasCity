@@ -69,7 +69,7 @@ def fake_command():
             if not state['tries']:
                 event('registered')
             elif 'limit' in state['tries'][-1]:
-                event('pause-' + state['tries'][-1]['outcome'])
+                event('pause-summary' if 'summary' in state else 'pause-' + state['tries'][-1]['outcome'])
             elif mode == 'kill-completed' and state.get('summary', {}).get('outcome') == 'merged':
                 event('completed')
 
@@ -109,7 +109,8 @@ def fake_command():
                 review_steps.reviewer.run_container(['docker', 'run'], 'fake-review', None, None, 10)
         outcome = {'bad-review': 'review_failed', 'partial': 'no_result', 'no-repro': 'needs_person',
                    'kill-refusal': 'needs_person', 'interrupt-refusal': 'needs_person'}.get(
-            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch', 'kill-recheck-answer') else 'clean')
+            mode, 'fix_needed' if mode in ('fix', 'recheck-refused', 'kill-fix-launch', 'kill-recheck-answer',
+                                           'fix-plan-limit', 'recheck-limit') else 'clean')
         reason = {'no_result': 'missing_packet', 'needs_person': 'no_command'}.get(outcome, '')
         receipt = dict(schema=1, run=run, base=base, candidate=candidate, outcome=outcome, fix=None,
                        **review_steps._inputs(bundle, spec, plan))
@@ -126,6 +127,9 @@ def fake_command():
         assert json.loads((review_dir / 'outcome.json').read_bytes())['outcome'] == 'fix_needed'
         assert bundle.read_bytes() == b'candidate' and spec.name == 'spec.md'
         event('fix-plan')
+        if mode == 'fix-plan-limit':
+            from infra.tests.test_planner_runner import claude_stream
+            batch.haiku.observe_call.get()(claude_stream('error', limits=rejection(), is_error=True), 1)
         (output / 'spec.md').write_bytes(b'fix spec')
         (output / 'seed.bundle').write_bytes(b'fix seed')
         (output / 'plan.json').write_text(json.dumps(dict(base_commit='c' * 40, beads=[dict(id='B1', needs=[])])))
@@ -138,6 +142,9 @@ def fake_command():
         assert bundle.read_bytes() == b'candidate' and fix_bundle.read_bytes() == b'fixed' and candidate == '4' * 40
         assert spec.read_bytes() != (fix_dir / 'spec.md').read_bytes()
         event('recheck')
+        if mode == 'recheck-limit':
+            from infra.tests.test_planner_runner import claude_stream
+            batch.haiku.observe_call.get()(claude_stream('error', limits=rejection(), is_error=True), 1)
         receipt = json.loads((review_dir / 'outcome.json').read_bytes())
         outcome = 'returned_to_planner' if mode in ('recheck-refused', 'kill-recheck-answer') else 'fixed'
         fix = dict(run=run, seed='c' * 40, candidate=candidate,
@@ -296,6 +303,9 @@ def fake_command():
             return reply()
         if args[:2] == ['docker', 'info']:
             event('info')
+            if mode == 'hold-tick':
+                print('locked', flush=True)
+                assert input() == 'continue'
             return reply(code=int(mode == 'docker-down'))
         if args[0] == 'infra/operator/claude-factory-up':
             assert is_haiku and args[2] == image_id and not running.exists()
@@ -726,7 +736,7 @@ class FactoryRunTests(unittest.TestCase):
         (self.root / 'stop-percent.json').write_text(settings)
 
     def test_limit_no_early_wake_and_no_try_spent(self):
-        for mode in ('limit', 'plan-limit', 'limit-launch', 'review-limit'):
+        for mode in ('limit', 'plan-limit', 'limit-launch', 'review-limit', 'fix-plan-limit', 'recheck-limit'):
             with self.subTest(mode=mode):
                 self.haiku()
                 self.command(mode, status=75)
