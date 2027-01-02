@@ -22,6 +22,15 @@ guard.ENTRY = entry  # As launched by Gas City, not as imported here.
 PROVIDER = guard.profile()['provider']
 ROUTE = [*PROVIDER['args'], *(item for key in ('model', 'effort') if key in PROVIDER['option_defaults']
                               for item in (f'--{key}', PROVIDER['option_defaults'][key]))]
+if cli == 'codex':
+    ROUTE = [*PROVIDER['args'], '--dangerously-bypass-approvals-and-sandbox', '--model', 'gpt-6-luna',
+             '-c', 'model_reasoning_effort=medium']
+
+
+def prompt(value):
+    return '[first-factory] pilot-test-author-1\n' + value if cli == 'codex' else value
+
+
 assert Path('/.dockerenv').exists() and Path(guard.CLIS[cli]).samefile('/fixtures/cursor-agent')
 
 
@@ -69,7 +78,7 @@ def failed_before_signal(operation):
             with patch.object(guard, 'BATCH_STAGE', '/bin/false'):
                 assert guard.prepare(guard.reserve('stop-race', 60)) == 75
         else:
-            assert guard.launch([*ROUTE, '1']) == 1
+            assert guard.launch([*ROUTE, prompt('1')]) == 1
         kill.assert_not_called()
     incident = json.loads((guard.HOLD / 'incident.json').read_text())
     assert incident['class'] == ('prepare_failed' if operation == 'prepare' else 'cli_exit_failure')
@@ -105,7 +114,7 @@ def incomplete(operation):
             if operation == 'prepare':
                 code = guard.prepare(guard.reserve('stop-budget-test', 60))
             else:
-                code = guard.launch([*ROUTE, '0'])
+                code = guard.launch([*ROUTE, prompt('0')])
         incident = json.loads((guard.HOLD / 'incident.json').read_text())
         entry = json.loads((guard.HOLD / 'native-suspend.log').read_text())
         # Only a deadline without an external stop drains past STOP_LIMIT, and that ends too.
@@ -177,7 +186,7 @@ def unavailable_cli():
     with patch.dict(guard.CLIS, {cli: '/opt/missing/' + Path(guard.CLIS[cli]).name}), \
             patch.object(os, 'fork') as fork, redirect_stderr(errors):
         try:
-            guard.launch([*ROUTE, '0'])
+            guard.launch([*ROUTE, prompt('0')])
         except SystemExit as error:
             assert error.code == 75 and 'CLI unavailable' in errors.getvalue()
         else:

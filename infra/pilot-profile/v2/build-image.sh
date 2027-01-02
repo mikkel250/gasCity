@@ -4,6 +4,7 @@
 #   infra/pilot-profile/v2/build-image.sh --auto TAG [COMMIT]
 #   infra/pilot-profile/v2/build-image.sh --luna TAG [COMMIT]
 #   infra/pilot-profile/v2/build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]
+#   infra/pilot-profile/v2/build-image.sh --codex CODEX_IMAGE TAG [COMMIT]
 # It adds whole files from COMMIT (default HEAD) to the pinned Option C image, and links to go and gofmt
 # in /usr/local/bin, then checks that the image holds exactly those bytes and links, root-owned and not
 # writable by workers. Prints the image ID.
@@ -21,21 +22,27 @@ base_id=sha256:fa60fe64f773243d44c02f219bf87d6c025f07d780c441a621a1e84c6e5d38e9
 fixed_path=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 fail() { printf 'build-image: %s\n' "$*" >&2; exit 1; }
 
-profile=composer-pilot-v2 claude_image=''
+profile=composer-pilot-v2 cli_image=''
 if [[ ${1:-} == --auto || ${1:-} == --luna ]]; then
     [[ $# == 2 || $# == 3 ]] || fail "usage: build-image.sh $1 TAG [COMMIT]"
     profile=${1#--}-pilot-v1
     shift
-elif [[ ${1:-} == --haiku ]]; then
-    [[ $# == 3 || $# == 4 ]] || fail "usage: build-image.sh --haiku CLAUDE_IMAGE TAG [COMMIT]"
-    [[ -n $2 ]] || fail "--haiku needs a CLAUDE_IMAGE"
-    profile=haiku-pilot-v1 claude_image=$2
+elif [[ ${1:-} == --haiku || ${1:-} == --codex ]]; then
+    [[ $# == 3 || $# == 4 ]] || fail "usage: build-image.sh ${1} CLI_IMAGE TAG [COMMIT]"
+    if [[ $1 == --haiku ]]; then
+        [[ -n $2 ]] || fail "--haiku needs a CLAUDE_IMAGE"
+        cli=claude label='Claude Code'
+    else
+        [[ -n $2 ]] || fail "--codex needs a CODEX_IMAGE"
+        cli=codex label=Codex
+    fi
+    flavor=${1#--} profile=${1#--}-pilot-v1 cli_image=$2
     shift 2
 fi
-[[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh [--auto | --luna | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
+[[ $# == 1 || $# == 2 ]] || fail "usage: build-image.sh [--auto | --luna | --haiku CLAUDE_IMAGE | --codex CODEX_IMAGE] TAG [COMMIT]"
 # An empty TAG is an empty argument, and one that starts with "-" is a second or unknown option.
-[[ -n $1 && $1 != -* && $claude_image != -* ]] ||
-    fail "usage: build-image.sh [--auto | --luna | --haiku CLAUDE_IMAGE] TAG [COMMIT]"
+[[ -n $1 && $1 != -* && $cli_image != -* ]] ||
+    fail "usage: build-image.sh [--auto | --luna | --haiku CLAUDE_IMAGE | --codex CODEX_IMAGE] TAG [COMMIT]"
 tag=$1
 root=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 commit=$(git -C "$root" rev-parse --verify --end-of-options "${2:-HEAD}^{commit}")
@@ -67,7 +74,7 @@ put() {
 # The image starts with this script, which copies the pilot's .gitignore; the pinned image predates both.
 put 0644 . infra/start-city.sh
 # An older source commit may predate the Cursor hook seed.
-if [[ -z $claude_image && -f $v2/gc-cursor-hooks.json ]]; then
+if [[ -z $cli_image && -f $v2/gc-cursor-hooks.json ]]; then
     put 0644 . "$v2/gc-cursor-hooks.json"
 fi
 put 0644 pilot pilot/.gitignore
@@ -105,29 +112,41 @@ if [[ $profile == luna-pilot-v1 ]]; then
     done
     rm "$context/rewritten"
 fi
-if [[ -n $claude_image ]]; then
-    dockerfile=Dockerfile.haiku added_layers=3
-    # The guard starts Claude only through the path the profile names, and Cursor only through the other.
-    install -m 0755 infra/experimental/cursor-guard "$context/factory/pilot-workflow/claude-guard"
-    put 0644 city-template "$v2/haiku/city.toml"
+if [[ -n $cli_image ]]; then
+    dockerfile=Dockerfile.$flavor added_layers=3
+    install -m 0755 infra/experimental/cursor-guard "$context/factory/pilot-workflow/$cli-guard"
+    put 0644 city-template "$v2/$flavor/city.toml"
     for role in pilot-test-author pilot-implementer; do
-        put 0644 "city-template/agents/$role" "$v2/haiku/agents/$role/agent.toml"
+        put 0644 "city-template/agents/$role" "$v2/$flavor/agents/$role/agent.toml"
     done
-    # Gas City writes a Claude worker's skills into the rig, where Git would show them as untracked.
-    printf '\n\n# Skills Gas City writes for a Claude Code worker\n.claude/\n' >> "$context/factory/pilot/.gitignore"
-    # The CLI, by the checksum install-tools.sh pins for the base image's architecture.
     arch=$(docker image inspect --format '{{.Architecture}}' "$base_id")
-    pin=$(sed -n "/^    $arch)\$/,/^        ;;\$/s/^        claude_sha=\([0-9a-f]\{64\}\)\$/\1/p" infra/install-tools.sh)
-    [[ $pin =~ ^[0-9a-f]{64}$ ]] || fail "infra/install-tools.sh pins no Claude Code checksum for $arch"
-    install -d -m 0755 "$context/claude"
-    source_container=$(docker create --pull never --network none "$claude_image" true) ||
-        fail "no local image $claude_image"
-    docker cp --follow-link "$source_container:/opt/claude/claude" "$context/claude/claude" >/dev/null || copy_failed=1
+    pin=$(sed -n "/^    $arch)\$/,/^        ;;\$/s/^        ${cli}_sha=\([0-9a-f]\{64\}\)\$/\1/p" infra/install-tools.sh)
+    [[ $pin =~ ^[0-9a-f]{64}$ ]] || fail "infra/install-tools.sh pins no $label checksum for $arch"
+    install -d -m 0755 "$context/$cli"
+    source_container=$(docker create --pull never --network none "$cli_image" true) || fail "no local image $cli_image"
+    docker cp --follow-link "$source_container:/opt/$cli/$cli" "$context/$cli/$cli" >/dev/null || copy_failed=1
     docker rm "$source_container" >/dev/null
-    [[ -z ${copy_failed:-} ]] || fail "$claude_image has no /opt/claude/claude"
-    [[ $(sha256sum < "$context/claude/claude") == "$pin  -" ]] ||
-        fail "/opt/claude/claude in $claude_image is not the pinned Claude Code for $arch"
-    chmod 0755 "$context/claude/claude"
+    [[ -z ${copy_failed:-} ]] || fail "$cli_image has no /opt/$cli/$cli"
+    [[ $(sha256sum < "$context/$cli/$cli") == "$pin  -" ]] || fail "/opt/$cli/$cli in $cli_image is not the pinned $label for $arch"
+    chmod 0755 "$context/$cli/$cli"
+    if [[ $cli == claude ]]; then
+        printf '\n\n# Skills Gas City writes for a Claude Code worker\n.claude/\n' >> "$context/factory/pilot/.gitignore"
+    else
+        added_layers=4
+        printf '\n\n# Skills Gas City writes for a Codex worker\n.agents/\n' >> "$context/factory/pilot/.gitignore"
+        install -m 0644 "$v2/codex/hooks.json" "$context/factory/gc-codex-hooks.json"
+        install -m 0644 "$v2/codex/config.toml" "$context/factory/gc-codex-config.toml"
+        install -m 0644 "$v2/codex/requirements.toml" "$context/requirements.toml"
+        # Never run the source image. Read only the verified CLI's own bundled catalog, offline.
+        # With another model listed the TUI uses it for titles; code mode also offers MCP tools.
+        docker run --rm --network none --pull never --entrypoint /opt/codex/codex \
+            -v "$context/codex:/opt/codex:ro" "$base_id" debug models --bundled |
+            jq -e '{models:[.models[] | select(.slug == "gpt-6-luna") | .tool_mode="direct" |
+                .supports_search_tool=false | .default_service_tier="default" | .service_tiers=[] |
+                .additional_speed_tiers=[]]} | select(.models | length == 1)' > "$context/codex/model.json"
+        jq -e '.models[] |= (.apply_patch_tool_type=null | .experimental_supported_tools=[])' \
+            "$context/codex/model.json" > "$context/codex/planner.json"
+    fi
 fi
 [[ $(find infra/bead_judge infra/planner -type f | wc -l) -eq \
    $(find "$context/factory/bead_judge" "$context/factory/planner" -type f | wc -l) ]] ||
@@ -149,7 +168,12 @@ layers() { docker image inspect --format '{{join .RootFS.Layers " "}}' "$1"; }
     fail "the image is not the pinned image plus $added_layers layer(s)"
 # The image must hold the staged bytes, root-owned and closed to group and others for writing.
 (cd factory && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > installed.sha256
-[[ -z $claude_image ]] || sha256sum claude/claude | sed 's|  claude/claude$|  /opt/claude/claude|' >> installed.sha256
+if [[ -n $cli_image ]]; then
+    sha256sum "$cli"/* | sed 's|  |  /opt/|' >> installed.sha256
+    if [[ $cli == codex ]]; then
+        sha256sum requirements.toml | sed 's|  |  /etc/codex/|' >> installed.sha256
+    fi
+fi
 docker run --rm -i --network none --entrypoint sh "$tag" -ec '
     cd /opt/factory
     cat > /tmp/installed.sha256

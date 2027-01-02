@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """One Linux subreaper owns the worker seat until its entire tree has exited.
 
-The worker is the Cursor or the Claude Code CLI, whichever the profile names.
+The worker is the Cursor, Claude Code or Codex CLI named by the profile.
 """
 import ctypes
 from datetime import datetime, timezone
@@ -23,7 +23,7 @@ HOLD, INFLIGHT = STATE / 'hold', STATE / 'inflight'
 PROFILE = Path('/opt/factory/profiles/active.json')
 # Each file name is a process name Gas City expects for that provider. Under
 # any other name it does not see the worker and starts a second one.
-CLIS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude'}
+CLIS = {'cursor': '/opt/cursor-agent/cursor-agent', 'claude': '/opt/claude/claude', 'codex': '/opt/codex/codex'}
 # Claude Code prefers either of these to the subscription login.
 CLAUDE_API_CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN')
 # Claude Code ranks this above --effort.
@@ -104,6 +104,10 @@ def worker_cli(data):
     if name == 'claude':
         for variable in CLAUDE_API_CREDENTIALS:
             os.environ.pop(variable, None)
+    if name == 'codex':
+        for variable in tuple(os.environ):
+            if variable.startswith(('OPENAI_', 'CODEX_', 'CHATGPT_')):
+                os.environ.pop(variable)
     return name, CLIS[name]
 
 
@@ -121,6 +125,15 @@ def check_route(data, args):
     defaults = provider.get('option_defaults')
     if not isinstance(defaults, dict):
         defaults = {}
+    if provider['name'] == 'codex':
+        # GC 1.5.1 adds exactly these options and a single city-prefixed prompt. A bare word
+        # in the prompt slot could instead be a subcommand, even after the pinned options.
+        if defaults != {'model': 'gpt-6-luna', 'effort': 'medium', 'permission_mode': 'unrestricted'}:
+            refuse('invalid Codex route in profile')
+        if (args[:-1] != ['--dangerously-bypass-approvals-and-sandbox', '--model', 'gpt-6-luna',
+                          '-c', 'model_reasoning_effort=medium'] or not args[-1].startswith('[first-factory] ')):
+            refuse('invalid Codex launch')
+        return
     route = {'--model': defaults.get('model')}
     if provider['name'] == 'claude':
         route['--effort'] = defaults.get('effort')

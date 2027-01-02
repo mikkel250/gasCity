@@ -57,5 +57,13 @@ RUN sh /tmp/install-tools.sh "$TARGETARCH" claude && rm /tmp/install-tools.sh
 ENV DISABLE_AUTOUPDATER=1
 USER factory
 
+# Native CLI source for the offline batch build, not a dispatch image.
+FROM factory-base AS factory-codex
+USER root
+ARG TARGETARCH
+COPY infra/install-tools.sh /tmp/install-tools.sh
+RUN sh /tmp/install-tools.sh "$TARGETARCH" codex && rm /tmp/install-tools.sh
+USER factory
+
 # Keep the non-guarded bootstrap as the implicit build/Compose target.
 FROM factory-base AS factory

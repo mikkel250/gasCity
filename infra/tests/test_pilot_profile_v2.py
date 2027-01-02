@@ -1,4 +1,4 @@
-"""The four schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
+"""The five schema 2 profiles, their validator and the generated batch formulas. No Docker and no Gas City.
 
     python3 -m unittest infra/tests/test_pilot_profile_v2.py
 """
@@ -25,6 +25,7 @@ V2 = ROOT / 'infra/pilot-profile/v2'
 PROFILE = ROOT / 'profiles/composer-pilot-v2.json'
 AUTO_PROFILE = ROOT / 'profiles/auto-pilot-v1.json'
 LUNA_PROFILE = ROOT / 'profiles/luna-pilot-v1.json'
+CODEX_PROFILE = ROOT / 'profiles/codex-pilot-v1.json'
 HAIKU_PROFILE = ROOT / 'profiles/haiku-pilot-v1.json'
 GENERATOR = V2 / 'render-batch-formulas.py'
 GUARD = '/opt/factory/pilot-workflow/cursor-guard'
@@ -72,6 +73,13 @@ EXPLAINED = {
     'cursor': {'ok': True, 'name': 'cursor', 'builtin_ancestor': 'cursor', 'resolved': {
         'command': GUARD, 'args': ['-f', '--trust'], 'env': None, 'resume_command': '', 'permission_modes': None,
         'option_defaults': {'mcp_approval': 'prompt', 'model': 'composer-2.5'}}},
+    'codex': {'ok': True, 'name': 'codex', 'builtin_ancestor': 'codex', 'resolved': {
+        **{key: json.loads(CODEX_PROFILE.read_text())['provider'][key] for key in ('command', 'args', 'option_defaults')},
+        'env': None, 'resume_command': '/opt/factory/pilot-workflow/codex-guard resume '
+        '--dangerously-bypass-approvals-and-sandbox --model gpt-6-luna -c model_reasoning_effort=medium {{.SessionKey}}',
+        'permission_modes': {'auto-edit': '--sandbox workspace-write --ask-for-approval never',
+                             'suggest': '--ask-for-approval untrusted --sandbox read-only',
+                             'unrestricted': '--dangerously-bypass-approvals-and-sandbox'}}},
     'claude': {'ok': True, 'name': 'claude', 'builtin_ancestor': 'claude', 'resolved': {
         'command': CLAUDE_GUARD, 'args': [DENIED], 'env': None, 'resume_command': '',
         'permission_modes': {'auto-edit': '--permission-mode acceptEdits', 'full-auto': '--permission-mode dontAsk',
@@ -763,6 +771,34 @@ class HaikuValidator(ValidatorCase):
         self.reset()
         self.agents = '[[agent]]\nname = "extra"\nprovider = "codex"\n'
         self.refused('profile/config mismatch: an agent names an unapproved provider')
+
+
+class CodexRoute(ValidatorCase):
+    CHECKED_IN = CODEX_PROFILE
+    ENVIRONMENT = {'CLAUDE_CODE_EFFORT_LEVEL': 'max'}
+
+    def test_exact_gc_launch(self):
+        self.assertEqual(self.validate()['requested_model'], 'gpt-6-luna')
+        city = tomllib.loads((V2 / 'codex/city.toml').read_text())
+        route = city['providers']['codex']
+        self.assertEqual(route['args'], self.profile['provider']['args'])
+        self.assertEqual(route['resume_command'], self.profile['provider']['command'] + ' resume {{.SessionKey}}')
+        for key, value in (('resume_command', ''), ('resume_command', 'codex resume {{.SessionKey}}'),
+                           ('permission_modes', None), ('env', {'OPENAI_BASE_URL': 'override'})):
+            self.reset()
+            self.explained['codex']['resolved'][key] = value
+            self.refused('profile/config mismatch: provider launch overrides')
+
+    def test_rejects_agreed_but_unapproved_route(self):
+        for field in ('args', 'model', 'effort', 'permission_mode'):
+            self.reset()
+            provider = self.profile['provider']
+            if field == 'args':
+                provider['args'].extend(['-c', 'service_tier=priority'])
+            else:
+                provider['option_defaults'][field] = 'other'
+            self.city_agrees()
+            self.refused('profile/config mismatch: provider and model pair')
 
 
 class ImageSources(unittest.TestCase):

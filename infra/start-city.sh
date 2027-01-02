@@ -20,16 +20,23 @@ fi
 
 mkdir -p "$city" "$pilot"
 # Gas City 1.5.1 fingerprints CopyFiles before writing these hooks on first use.
-# Seed only images that ship the Cursor hooks, without replacing existing files.
-seed=/opt/factory/gc-cursor-hooks.json
 for seat in /factory/pilot-seats/test-author /factory/pilot-seats/implementer; do
     mkdir -p "$seat"
-    hooks=$seat/.cursor/hooks.json
-    if [ -f "$seed" ] && [ ! -e "$hooks" ] && [ ! -L "$hooks" ]; then
-        mkdir -p "${hooks%/*}"
-        cp "$seed" "$hooks"
-    fi
+    for provider in cursor codex; do
+        seed=/opt/factory/gc-$provider-hooks.json
+        hooks=$seat/.$provider/hooks.json
+        if [ -f "$seed" ] && [ ! -e "$hooks" ] && [ ! -L "$hooks" ]; then
+            mkdir -p "${hooks%/*}"
+            cp "$seed" "$hooks"
+        fi
+    done
 done
+# Only these eight GC hook declarations are trusted, never a blanket hook-trust bypass.
+config=$HOME/.codex/config.toml
+if [ -f /opt/factory/gc-codex-config.toml ] && [ ! -e "$config" ] && [ ! -L "$config" ]; then
+    mkdir -p "$HOME/.codex"
+    cp /opt/factory/gc-codex-config.toml "$config"
+fi
 if ! git -C "$pilot" rev-parse --verify HEAD >/dev/null 2>&1; then
     git -C "$pilot" init --initial-branch=main
     cp /opt/factory/pilot/go.mod /opt/factory/pilot/main.go /opt/factory/pilot/main_test.go "$pilot/"

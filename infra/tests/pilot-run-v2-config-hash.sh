@@ -53,6 +53,10 @@ done < <(find /opt/factory/bead_judge /opt/factory/planner -type f -print0)
 guard=$(jq -er .provider.command /opt/factory/profiles/active.json)
 case "$(jq -er .name /opt/factory/profiles/active.json)" in
     composer-pilot-v2|auto-pilot-v1|luna-pilot-v1) [[ $guard == "$tools/cursor-guard" && ! -e $tools/claude-guard ]] || fail "unexpected guard for Cursor" ;;
+    codex-pilot-v1)
+        [[ $guard == "$tools/codex-guard" ]] || fail "unexpected guard for Codex"
+        cmp -s -- "$guard" "$tools/cursor-guard" || fail "codex-guard is not the guard"
+        covered+=("$guard") ;;
     haiku-pilot-v1)
         [[ $guard == "$tools/claude-guard" ]] || fail "unexpected guard for Haiku"
         cmp -s -- "$guard" "$tools/cursor-guard" || fail "claude-guard is not the guard"

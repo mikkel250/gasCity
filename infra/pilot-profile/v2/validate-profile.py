@@ -39,11 +39,39 @@ REPLAY_FORMULA = 'catalog-replay'
 FORMULA_KEYS = {'formula', 'description', 'requires', 'vars', 'steps'}
 SCOPE_KEYS = {'id', 'title', 'needs', 'metadata'}
 WORKER_KEYS = {'id', 'title', 'needs', 'description', 'metadata', 'check'}
-# The four approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
+# The five approved worker routes: a profile, its provider, and the arguments and options that provider resolves to.
 # Nothing else is accepted, whatever the city resolves. Gas City's built-in Claude provider
 # defaults to effort = max, so the Claude route states its effort. Each of the four denied tools
 # can start a subagent on another model. The "=" keeps the flag from reading the prompt as a tool name.
+CODEX_ARGS = [
+    '--no-daemon',
+    '-c', 'projects./factory/pilot-seats/test-author.trust_level=trusted',
+    '-c', 'projects./factory/pilot-seats/implementer.trust_level=trusted',
+    '--strict-config',
+    '-c', 'service_tier=default',
+    '-c', 'model_catalog_json=/opt/codex/model.json',
+    '-c', 'features.fast_mode=false',
+    '-c', 'features.ultrafast_mode=false',
+    '-c', 'features.multi_agent=false',
+    '-c', 'features.multi_agent_v2=false',
+    '-c', 'agents.enabled=false',
+    '-c', 'web_search=disabled',
+    '-c', 'features.apps=false',
+    '-c', 'features.plugins=false',
+    '-c', 'features.image_generation=false',
+    '-c', 'tools.experimental_request_user_input.enabled=false',
+    '-c', 'features.goals=false',
+    '-c', 'features.browser_use=false',
+    '-c', 'features.computer_use=false',
+    '-c', 'check_for_update_on_startup=false',
+    '-c', 'forced_login_method=chatgpt',
+    '-c', 'cli_auth_credentials_store=file',
+]
+CODEX_RESUME = (str(TOOLS / 'codex-guard') + ' resume --dangerously-bypass-approvals-and-sandbox '
+                '--model gpt-6-luna -c model_reasoning_effort=medium {{.SessionKey}}')
 ROUTES = {
+    'codex-pilot-v1': ('codex', CODEX_ARGS,
+                       {'model': 'gpt-6-luna', 'permission_mode': 'unrestricted', 'effort': 'medium'}),
     'composer-pilot-v2': ('cursor', ['-f', '--trust'], {'model': 'composer-2.5', 'mcp_approval': 'prompt'}),
     'auto-pilot-v1': ('cursor', ['-f', '--trust'], {'model': 'auto', 'mcp_approval': 'prompt'}),
     'luna-pilot-v1': ('cursor', ['-f', '--trust'], {'model': 'gpt-6-luna-medium', 'mcp_approval': 'prompt'}),
@@ -55,6 +83,9 @@ PLANNER_MODELS = {name: options['model'] for name, (_, _, options) in ROUTES.ite
 # The flags a provider may turn a permission mode into: none for Cursor, the built-in's for Claude.
 PERMISSION_MODES = {
     'cursor': None,
+    'codex': {'auto-edit': '--sandbox workspace-write --ask-for-approval never',
+              'suggest': '--ask-for-approval untrusted --sandbox read-only',
+              'unrestricted': '--dangerously-bypass-approvals-and-sandbox'},
     'claude': {'auto-edit': '--permission-mode acceptEdits', 'full-auto': '--permission-mode dontAsk',
                'plan': '--permission-mode plan', 'unrestricted': '--dangerously-skip-permissions'},
 }
@@ -220,14 +251,15 @@ def validate():
     route, args, options = ROUTES[profile['name']]
     require_equal('provider and model pair', [declared.get('name'), declared.get('args'), declared.get('option_defaults')],
                   [route, args, options])
-    if 'effort' in options:
+    if route == 'claude':
         require_equal(EFFORT_VARIABLE + ' in the environment', ENVIRONMENT.get(EFFORT_VARIABLE), options['effort'])
     provider = json.loads(gc_output('config', 'explain', '--provider', route, '--json'))
     resolved = provider['resolved']
     require_equal('provider ancestry and executable',
                   [provider['ok'], provider['builtin_ancestor'], resolved['command']],
                   [True, route, str(TOOLS / (route + '-guard'))])
-    if (resolved['env'] or resolved['resume_command'] or
+    resume = CODEX_RESUME if route == 'codex' else ''
+    if (resolved['env'] or (resolved['resume_command'] or '') != resume or
             (resolved['permission_modes'] or None) != PERMISSION_MODES[route]):
         raise ValueError('profile/config mismatch: provider launch overrides')
     require_equal('provider', declared, {
@@ -237,7 +269,7 @@ def validate():
     # An agent on the other approved provider (the manual cursor-smoke probe in a Claude city) must
     # launch through that provider's guard, which refuses a provider the profile does not name.
     for other in sorted({agent['provider'] for agent in config['agent'] if 'provider' in agent} - {route}):
-        if other not in PERMISSION_MODES:
+        if other not in ('cursor', 'claude'):
             raise ValueError('profile/config mismatch: an agent names an unapproved provider')
         explained = json.loads(gc_output('config', 'explain', '--provider', other, '--json'))
         require_equal(other + ' provider executable', [explained['ok'], explained['resolved']['command']],
