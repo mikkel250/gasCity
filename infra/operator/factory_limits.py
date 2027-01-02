@@ -90,21 +90,14 @@ def claude_call(data, status):
     events = stream['limits']
     billing(events)
     result = stream['result']
-    if (not events or stream['api_key_sources'] != ['none'] or not stream['models']
+    # An incomplete stream may contradict the events before the bad row.
+    if (not stream['complete'] or not events or stream['api_key_sources'] != ['none'] or not stream['models']
             or stream['models'][0] != runner.HAIKU_MODEL
             or any(model not in (runner.HAIKU_MODEL, '<synthetic>') for model in stream['models'])
             or not (result.get('is_error') is True if result is not None else status)):
         return None
-    # The runner intentionally keeps partial events for diagnostics. A malformed tail or a
-    # contradictory login must not turn a partial record into permission to restart.
-    try:
-        rows = [json.loads(line, object_pairs_hook=preflight.unique_json_object)
-                for line in data.split(b'\n') if line.strip()]
-        if (any(not isinstance(row, dict) or row.get('apiKeySource', 'none') != 'none' for row in rows)
-                or any(row.get('type') == 'result' for row in rows[:-1])
-                or [row.get('rate_limit_info') for row in rows if row.get('type') == 'rate_limit_event'] != events):
-            return None
-    except (ValueError, RecursionError):
+    # Only init rows set api_key_sources, and a rejection replaces an api_key_route failure.
+    if any(json.loads(line).get('apiKeySource', 'none') != 'none' for line in data.split(b'\n') if line.strip()):
         return None
     return refusal('claude', events)
 

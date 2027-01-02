@@ -44,6 +44,28 @@ class LimitTests(unittest.TestCase):
             with self.subTest(stream=stream):
                 self.assertIsNone(limits.claude_call(stream, 1))
 
+    def test_structurally_wrong_stream_is_not_a_refusal(self):
+        good = claude_stream('quota', limits=self.event, is_error=True)
+        self.assertEqual(limits.claude_call(good, 1)['window'], 'five_hour')
+        init, event, answer, result = good.splitlines()
+        self.assertIsNotNone(limits.claude_call(b'\n'.join((init, event, answer)), 1))  # Claude never finished.
+        for name, rows in {
+                'result with bad modelUsage': (init, event, answer, b'{"type":"result","is_error":false,"modelUsage":[]}'),
+                'assistant without content': (init, event, b'{"type":"assistant","message":{"content":"x"}}', result),
+                'assistant without content, no result': (init, event, b'{"type":"assistant","message":{}}'),
+                'row that is not an object': (init, event, answer, b'[]', result),
+                'bad second limit': (init, event, b'{"type":"rate_limit_event"}'),
+                'row after the result': (init, event, answer, result, answer),
+                'another model': (init, event, answer.replace(b'claude-haiku-5-5', b'claude-opus-5-6'), result),
+                'another model in the result': (init, event, answer, result.replace(b'claude-haiku-5-5', b'claude-opus-5-6')),
+                'no login row': (event, answer, result),
+                'started without a real model': (init.replace(b'claude-haiku-5-5', b'<synthetic>'), event, result),
+                'no error': (init, event, answer, result.replace(b'"is_error": true', b'"is_error": false')),
+                'later allowed': (init, event, answer, event.replace(b'"rejected", "isU', b'"allowed", "isU'), result),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(limits.claude_call(b'\n'.join(rows), 1))
+
     def test_rejection_record_is_independent_of_the_reset_read(self):
         evidence = {'status': 'refused'}
         limit = limits.checked_refusal('test', evidence, 'short', NOW + 60, {'short': 60})
@@ -90,11 +112,24 @@ class LimitTests(unittest.TestCase):
         self.assertIsNone(worker_evidence.held_limit(status, 'cursor', launch))
         for change in (dict(phase='prepare'), dict(reaped_all=False), dict(exit_code=0), dict(cli_exit_code=None),
                        dict(provider='cursor'), dict(at=limits.utc(NOW + 1)), dict(at='2027-01-02 00:00:00Z'),
+                       dict(cli_exit_code=2), dict(id='not an id'), dict(cli='cursor'), dict(at=limits.utc(NOW - 1)),
                        dict(rate_limit_event=None), {'class': 'gate_failure'}):
             with self.subTest(change=change):
                 modified = dict(marker, **change)
                 self.assertIsNone(worker_evidence.held_limit(dict(modified, markers=[modified]), 'claude', launch))
                 self.assertIsNone(worker_evidence.held_limit(dict(modified, markers=[marker]), 'claude', launch))
+
+    def test_worker_time_limit_can_pause_only_with_its_own_rejection(self):
+        event = dict(type='rate_limit_event', rate_limit_info=self.event)
+        marker = dict(guard='hold', id='abc-123', phase='worker', cli='claude', reaped_all=True, at=limits.utc(NOW),
+                      exit_code=124, rate_limit_event=event, **{'class': 'worker_wall_time_exceeded'})
+        launch = dict(dispatched=NOW)
+        self.assertEqual(worker_evidence.held_limit(dict(marker, markers=[marker]), 'claude', launch)['window'], 'five_hour')
+        for change in (dict(exit_code=1), dict(provider='claude'), dict(rate_limit_event=None),
+                       {'class': 'gate_failure'}):
+            with self.subTest(change=change):
+                modified = dict(marker, **change)
+                self.assertIsNone(worker_evidence.held_limit(dict(modified, markers=[modified]), 'claude', launch))
 
     def test_guard_diagnostics_drop_unrecognized_values(self):
         status = dict(guard='hold', provider='NOT_FOR_LOGS', phase='NOT_FOR_LOGS', cli='NOT_FOR_LOGS',
