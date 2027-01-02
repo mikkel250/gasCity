@@ -28,7 +28,8 @@ class ContractTests(unittest.TestCase):
 
     def test_versioned_prompt_is_the_design_prompt(self):
         prompt, schema = self.design_blocks()
-        self.assertEqual(review.PROMPT_TEMPLATE.read_text(encoding='utf-8'), prompt)
+        self.assertEqual(review.PROMPT_TEMPLATE.with_name('prompt-v1.txt').read_text(encoding='utf-8'), prompt)
+        self.assertIn('Use no tools', review.prompt_prefix())
         self.assertTrue(findings.SCHEMA_TEXT.startswith(schema))
         self.assertEqual(findings.MAX_FINDINGS, 8)
         prefix = review.prompt_prefix()

@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Take an approved stockroom spec or exported candidate through review to a checked or open PR."""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from infra.operator import batch_steps as batch  # noqa: E402
+from infra.publisher import stockroom  # noqa: E402
+from infra.reviewer import review_steps  # noqa: E402
+
+ROOT = Path.home() / '.local/state/gascity/factory-runs'
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Run:
+    def __init__(self, path, data):
+        self.path, self.data = path, data
+        self.tries = data['tries']
+        self.seed, self.plan, self.collect = ('lineage',) * 3 if data.get('candidate') else ('seed', 'plan', 'collect')
+
+    def save(self):
+        temp = self.path / '.run.tmp'
+        temp.write_text(json.dumps(self.data, indent=2) + '\n')
+        temp.replace(self.path / 'run.json')
+
+    def latest(self, name):
+        return next(t for t in reversed(self.tries) if t['step'] == name)
+
+    def file(self, step, name):
+        record = self.latest(step)
+        path = self.path / record['directory'] / name
+        if not path.is_file() or batch.digest(path) != record['hashes'].get(name):
+            raise batch.Stop(f'changed {path}')
+        return path
+
+    def finish(self, record, outcome, reason):
+        directory = self.path / record['directory']
+        hashes = {str(f.relative_to(directory)): batch.digest(f) for f in directory.rglob('*') if f.is_file()}
+        record.update(end=now(), outcome=outcome, reason=reason, hashes=hashes)
+        self.save()
+
+    def attempt(self, name, number, work):
+        self.current = dict(step=name, start=now(), end=None, pid=os.getpid(), directory=f'{name}.{number}',
+                            outcome='running', reason=None, hashes={}, profile=batch.PROFILE, requested_model=batch.MODEL,
+                            model_reason='only approved profile with quota')
+        self.out = self.path / self.current['directory']
+        self.data.pop('summary', None)
+        self.tries.append(self.current)
+        self.save()
+        print(f'{name}: {self.out}', flush=True)
+        try:
+            self.out.mkdir()
+            work(self)
+        except batch.Stop as exc:
+            self.finish(self.current, 'fail', str(exc))
+        except (batch.NoResult, KeyboardInterrupt, OSError, subprocess.SubprocessError) as exc:
+            self.finish(self.current, 'no_result', str(exc) or 'interrupted')
+        else:
+            self.finish(self.current, 'pass', None)
+
+    def summary(self, outcome, reason=None):
+        latest = {t['step']: t for t in self.tries}
+        original = latest.get(self.collect, {}).get('candidate')
+        fix = latest.get('fix-collect', {}).get('candidate')
+        last = self.tries[-1]
+        review = latest.get('review', {})
+        repair = latest.get('recheck', latest.get('fix-plan', {}))
+        if last['step'].startswith('fix-') and last['outcome'] != 'pass':
+            repair = last
+        elapsed = datetime.fromisoformat(last['end']) - datetime.fromisoformat(self.tries[0]['start'])
+        summary = dict(outcome=outcome, reason=reason, original=original, fix_candidate=fix,
+                       candidate=last.get('head') or fix or original, url=last.get('url'),
+                       review=review.get('result', review.get('outcome')),
+                       fix=repair.get('result', repair.get('outcome')),
+                       total_seconds=round(elapsed.total_seconds(), 2))
+        if outcome == 'ready to publish':
+            summary['command'] = f'infra/operator/factory-run resume {self.path.name} --publish'
+        self.data['summary'] = summary
+        self.save()
+        for t in self.tries:
+            print(f"{t['directory']}: {t['outcome']} | {t['profile']} {t['requested_model']} ({t['model_reason']})")
+        print(json.dumps(summary, indent=2))
+
+    def stopped(self, record, reason):
+        print(f"{record['step']}: {reason}; see {self.path / record['directory']}", file=sys.stderr)
+        self.summary('needs_person' if reason.startswith('needs_person') else record['outcome'], reason)
+        if record.get('waiting_for') and record['outcome'] == 'no_result' and not reason.startswith('needs_person'):
+            print('Leaving the factory running; resume to wait again.', file=sys.stderr)
+        else:
+            batch.stop(record.get('project'))
+        return 1
+
+    def recover(self):
+        last = self.tries[-1]
+        if last['outcome'] == 'fail':
+            return self.stopped(last, last['reason'])
+        if last['outcome'] == 'running':
+            self.finish(last, 'no_result', 'interrupted')
+        if last['outcome'] == 'no_result':
+            if last['step'] in ('review', 'recheck') and 'outcome.json' in last['hashes']:
+                try:
+                    result = saved_review(self, last['step'])
+                    if result['outcome'] != 'no_result':
+                        review_result(last, result)
+                        self.finish(last, 'pass', None)
+                        return
+                except batch.Stop as exc:
+                    self.finish(last, 'fail', str(exc))
+                    return self.stopped(last, str(exc))
+            batch.contain(last)
+            if sum(t['step'] == last['step'] for t in self.tries) >= 2:
+                return self.stopped(last, 'needs_person: ' + last['reason'])
+        # Only an unfinished wait can invalidate a passed launch. Check its evidence before replacing it.
+        if last.get('waiting_for') and last['outcome'] == 'no_result':
+            launch = self.latest(last['waiting_for'])
+        elif last.get('launched_at') and last['outcome'] == 'pass':
+            launch = last
+        else:
+            return
+        if launch['outcome'] == 'pass':
+            try:
+                self.file(launch['step'], 'launch.txt')
+            except batch.Stop as exc:
+                last.update(outcome='fail', reason=str(exc))
+                self.save()
+                return self.stopped(last, last['reason'])
+            if batch.running_since(launch['project']) != launch['launched_at']:
+                batch.stop(launch['project'])
+                launch.update(outcome='no_result', reason='container restarted')
+                self.save()
+
+    def run(self):
+        if self.tries and self.recover():
+            return 1
+        for name, work in workflow(self):
+            prior = [t for t in self.tries if t['step'] == name]
+            if prior and prior[-1]['outcome'] == 'pass':
+                continue
+            if len(prior) >= 2:
+                return self.stopped(prior[-1], 'needs_person: ' + prior[-1]['reason'])
+            self.attempt(name, len(prior) + 1, work)
+            if self.current['outcome'] != 'pass':
+                reason = self.current['reason']
+                if prior and self.current['outcome'] == 'no_result':
+                    reason = 'needs_person: ' + reason
+                return self.stopped(self.current, reason)
+        self.summary('open_pr' if self.data['publish'] else 'ready to publish')
+        return 0
+
+
+def import_candidate(run):
+    # Copy only these four inputs. Never take a verdict, a run ID or a target from the export.
+    pub = stockroom.pub
+    limits = {'candidate.bundle': pub.BUNDLE_LIMIT, 'plan.json': pub.PLAN_LIMIT,
+              'chain.json': pub.RECORD_LIMIT, 'spec.md': batch.preflight.SPEC_LIMIT}
+    try:
+        for name, limit in limits.items():
+            with pub.open_regular(Path(run.data['candidate']) / name) as f:
+                data = f.read(limit + 1)
+            if not data or len(data) > limit:
+                raise batch.Stop(f'invalid {name}')
+            (run.out / name).write_bytes(data)
+        hashes = {name: batch.digest(run.out / name) for name in limits}
+        if hashes != run.data.setdefault('inputs', hashes):
+            raise batch.Stop('changed candidate inputs')
+        run.save()
+        plan = run.out / 'plan.json'
+        _, base, spec_hash, beads = batch.lineage.read_plan(plan, hashes['plan.json'], {})
+        if hashes['spec.md'] != spec_hash:
+            raise batch.Stop('spec_mismatch')
+        chain = pub.approved_chain(argparse.Namespace(chain=run.out / 'chain.json', plan_sha256=hashes['plan.json']),
+                                   argparse.Namespace(base=base), argparse.Namespace(beads=[b.id for b in beads]))
+    except stockroom.Refused as exc:
+        raise batch.Stop('chain_mismatch' if exc.reason == 'invalid_approval' else exc.reason) from None
+    except (OSError, ValueError) as exc:
+        raise batch.Stop(f'invalid candidate: {exc}') from None
+    try:
+        batch.check_lineage(run, run.out / 'candidate.bundle', plan, run.out / 'spec.md', chain)
+    except batch.NoResult as exc:
+        # Lineage exit 3 covers both bad inputs and unavailable infrastructure. The import is pinned.
+        if str(exc) in ('invalid_bundle', 'bundle_hash_mismatch', 'sha_mismatch', 'base_too_large'):
+            raise batch.Stop(f'invalid candidate: {exc}') from None
+        raise
+    run.current.update(seed=base, candidate=chain['commits'][-1]['commit'])
+
+
+def pilot(run, prefix=''):
+    if not prefix and run.data.get('candidate'):
+        return run.path.name
+    return run.latest(prefix + 'launch')['pilot']
+
+
+def saved_review(run, step):
+    receipt = batch.parse(run.file(step, 'outcome.json').read_bytes(), 'review_mismatch')
+
+    def check(record, seed, plan, collect, prefix=''):
+        inputs = review_steps._inputs(run.file(collect, 'candidate.bundle'), run.file(seed, 'spec.md'),
+                                      run.file(plan, 'plan.json'))
+        inputs.update(run=pilot(run, prefix), candidate=run.latest(collect)['candidate'])
+        inputs['seed' if prefix else 'base'] = run.latest(seed)['seed']
+        if not isinstance(record, dict) or any(record.get(k) != v for k, v in inputs.items()):
+            raise batch.Stop('review_mismatch')
+
+    if receipt.get('schema') != 1 or not isinstance(receipt.get('outcome'), str):
+        raise batch.Stop('review_mismatch')
+    check(receipt, run.seed, run.plan, run.collect)
+    if step == 'recheck':
+        first = batch.parse(run.file('review', 'outcome.json').read_bytes(), 'review_mismatch')
+        if receipt.get('packets') != first.get('packets'):
+            raise batch.Stop('review_mismatch')
+        check(receipt.get('fix'), 'fix-plan', 'fix-plan', 'fix-collect', 'fix-')
+    elif receipt.get('fix') is not None:
+        raise batch.Stop('review_mismatch')
+    return receipt
+
+
+def review(run):
+    step = run.current['step']
+    spec = run.file(run.seed, 'spec.md')
+    bundle = run.file(run.collect, 'candidate.bundle')
+    options = dict(image=batch.IMAGE, login_volume=batch.LOGIN_VOLUME)
+    batch.subscription()
+    if step == 'review':
+        result = review_steps.review(bundle, run.latest(run.seed)['seed'], run.latest(run.collect)['candidate'],
+                                     spec, run.file(run.plan, 'plan.json'), run.out, run=pilot(run), **options)
+    elif step == 'fix-plan':
+        result = review_steps.plan_fix(run.file('review', 'outcome.json').parent, bundle, spec, run.out, **options)
+        if result['outcome'] == 'ready':
+            run.current['seed'] = result['seed']
+    else:
+        result = review_steps.recheck(run.file('review', 'outcome.json').parent,
+                                      run.file('fix-plan', 'planner-run.json').parent, bundle, spec,
+                                      run.file('fix-collect', 'candidate.bundle'), run.latest('fix-collect')['candidate'],
+                                      run.out, run=pilot(run, 'fix-'), **options)
+    review_result(run.current, result)
+
+
+def review_result(record, result):
+    passes = {'review': ('clean', 'fix_needed'), 'fix-plan': ('ready',), 'recheck': ('fixed',)}
+    outcome = record['result'] = result['outcome']
+    if outcome == 'no_result':
+        raise batch.NoResult(result['reason'])
+    if outcome not in passes[record['step']]:
+        detail = result.get('gaps') or result.get('questions')
+        reason = outcome + (': ' + result['reason'] if result.get('reason') else '')
+        raise batch.Stop(reason + (' ' + json.dumps(detail) if detail else ''))
+
+
+def publish(run):
+    fixed = run.latest('review')['result'] == 'fix_needed'
+    send = run.data['publish']
+    args = ['--publish' if send else '--check-only', '--repo', run.data['repo'], '--base', run.data['base'],
+            '--target', run.data['target'], '--review', str(run.file('recheck' if fixed else 'review', 'outcome.json'))]
+    prefixes = ('', 'fix-') if fixed else ('',)
+    for prefix in prefixes:
+        collect = 'fix-collect' if prefix else run.collect
+        plan = 'fix-plan' if prefix else run.plan
+        args += ['--' + prefix + 'run-id', pilot(run, prefix)]
+        for key, name in [('bundle', 'candidate.bundle'), ('chain', 'chain.json'), ('lineage', 'lineage.json'),
+                          ('plan', 'plan.json')]:
+            args += ['--' + prefix + key, str(run.file(plan if key == 'plan' else collect, name))]
+    receipt = stockroom.run(args)
+    (run.out / 'publisher.json').write_text(json.dumps(receipt) + '\n')
+    reason = receipt['reason']
+    if reason in ('infra_error', 'transport_error', 'cleanup_failed', 'interrupted', 'bundle_timeout',
+                  'bundle_failed', 'scanner_timeout', 'scanner_failed'):
+        raise batch.NoResult(reason)
+    if reason != 'pass':
+        raise batch.Stop(reason)
+    if receipt['state'] != ('open_pr' if send else 'checked') or (send and not receipt.get('url')):
+        raise batch.Stop('unexpected publisher receipt')
+    run.current.update(head=receipt['candidate'], url=receipt.get('url'))
+
+
+def workflow(run):
+    if run.data.get('candidate'):
+        yield 'lineage', import_candidate
+    else:
+        yield 'seed', batch.seed
+        yield 'plan', batch.plan
+        yield from batch.steps('seed', 'plan')
+    yield 'review', review
+    if run.latest('review')['result'] == 'fix_needed':
+        yield 'fix-plan', review
+        yield from batch.steps('fix-plan', 'fix-plan', prefix='fix-')
+        yield 'recheck', review
+    yield ('publish' if run.data['publish'] else 'check-publish'), publish
+
+
+def new(args):
+    path = ROOT / uuid.uuid4().hex[:16]
+    path.mkdir()
+    run = Run(path, dict(repo=str(args.repo.resolve()), base=args.base, target=args.target, publish=args.publish,
+                         candidate=str(args.candidate.resolve()) if args.candidate else None, tries=[]))
+    if args.spec:
+        spec = path / 'spec.md'
+        spec.write_bytes(args.spec.read_bytes())
+        run.data['spec_sha256'] = batch.digest(spec)
+    run.save()
+    return run
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest='command', required=True)
+    start = commands.add_parser('new', allow_abbrev=False)
+    inputs = start.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--spec', type=Path)
+    inputs.add_argument('--candidate', type=Path)
+    start.add_argument('--target', default='mikkel250/' + stockroom.PREVIEW)
+    start.add_argument('--publish', action='store_true')
+    start.add_argument('--repo', type=Path, required=True)
+    start.add_argument('--base', required=True, type=batch.runner.pattern(batch.runner.COMMIT, 'a full commit SHA'))
+    resume = commands.add_parser('resume', allow_abbrev=False)
+    resume.add_argument('--publish', action='store_true')
+    resume.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
+    args = parser.parse_args()
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
+    os.umask(0o077)
+    os.environ['DOCKER_CONTEXT'] = batch.CONTEXT
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with (ROOT / 'lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.exit(1, 'another factory-run is active\n')
+        if args.command == 'new':
+            run = new(args)
+        else:
+            path = ROOT / args.id
+            run = Run(path, json.loads((path / 'run.json').read_bytes()))
+            if args.publish and not run.data['publish']:
+                if not run.tries or run.tries[-1]['step'] != 'check-publish' or run.tries[-1]['outcome'] != 'pass':
+                    parser.exit(1, 'this run is not ready to publish\n')
+                run.data['publish'] = True
+                run.save()
+        print(f'Run {run.path.name}: {run.path}', flush=True)
+        return run.run()
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (OSError, batch.Stop, batch.NoResult, subprocess.SubprocessError) as exc:
+        sys.exit(f'factory-run: {exc}; see {ROOT}')
