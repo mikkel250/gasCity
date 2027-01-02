@@ -1,4 +1,5 @@
 """Host-only login for one-shot Claude calls. The image pin is not part of the image."""
+from contextvars import ContextVar
 import os
 import re
 import selectors
@@ -8,6 +9,8 @@ import time
 IMAGE = 'sha256:fe4dce0b6003b9c49ec666f0dfce446d23e93fc8074dfdbd1c189a29fcfc8464'  # haiku-pilot-v1, canaries passed January 2, 2027
 TOKEN = 'CLAUDE_CODE_OAUTH_TOKEN'
 SERVICE = 'gascity-factory-claude'
+# The host operator can journal a failed call before the planner or reviewer reduces it to a reason.
+observe_call = ContextVar('observe_call', default=None)
 
 
 def check(image):
@@ -65,4 +68,6 @@ def capture(child, token, timeout, limits):
     child.wait(timeout=deadline - time.monotonic())
     if any(token in stream for stream in data):
         raise ValueError('Claude output contained the login; discarded')
+    if observe := observe_call.get():
+        observe(bytes(data[0]), child.returncode)
     return data
