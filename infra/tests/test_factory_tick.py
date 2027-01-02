@@ -253,17 +253,27 @@ class TickTests(unittest.TestCase):
         self.assertIn('is unfinished', self.invoke('resume', path.parent.name, status=1))
 
     def test_parked_run_frees_the_factory_and_can_be_resumed(self):
-        self.invoke(*self.new, '--merge', mode='interrupt-wait', status=1)
+        self.env['TEST_HAIKU'] = '1'
+        self.invoke(*self.new, '--profile', 'haiku-pilot-v1', '--merge', mode='plan-limit', status=75)
         path, _ = self.standalone()
-        before = len(self.events())
         self.invoke('park', path.parent.name)
-        self.assertTrue([call for call in self.events()[before:] if call.startswith('down gascity-frun-')])
-        self.assertEqual(self.standalone()[1]['summary']['outcome'], 'parked')
+        self.advance()
         self.invoke('tick')  # It no longer wakes by itself.
         self.assertEqual(self.standalone()[1]['summary']['outcome'], 'parked')
         self.assertIn('only a paused', self.invoke('park', path.parent.name, status=1))
         self.invoke('resume', path.parent.name)
         self.assertEqual(self.standalone()[1]['summary']['outcome'], 'merged')
+
+    def test_a_batch_with_an_unread_result_cannot_be_parked(self):
+        self.invoke(*self.new, '--merge', mode='interrupt-wait', status=1)
+        path, _ = self.standalone()
+        before = self.events()
+        self.assertIn('finished batch', self.invoke('park', path.parent.name, status=1))
+        self.assertEqual(self.events(), before)
+        self.invoke('resume', path.parent.name)
+        data = self.standalone()[1]
+        self.assertEqual(data['summary']['outcome'], 'merged')
+        self.assertEqual([t['outcome'] for t in data['tries'] if t['step'] == 'launch'], ['pass'])
 
     def test_a_possible_merge_cannot_be_parked(self):
         self.invoke(*self.first)

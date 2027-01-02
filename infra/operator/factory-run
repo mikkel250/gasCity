@@ -510,6 +510,8 @@ def park(path, data):
         raise batch.Stop('only a paused or interrupted run can be parked')
     if last['step'] in ('merge', 'sync-fork'):
         raise batch.Stop('this run may have merged its PR; resume it')
+    if last['outcome'] != 'paused' and last['step'] in ('wait', 'collect', 'fix-wait', 'fix-collect'):
+        raise batch.Stop('this run may have a finished batch to read; resume it')
     batch.remove_one_shots(last)
     batch.down(last.get('project'))
     Run(path, data).summary('parked', last['reason'])
