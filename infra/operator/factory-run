@@ -416,6 +416,8 @@ def review_result(record, result):
     passes = {'review': ('clean', 'fix_needed'), 'fix-plan': ('ready',), 'recheck': ('fixed',)}
     outcome = record['result'] = result['outcome']
     if outcome == 'no_result':
+        if record.get('account') and result['reason'] in batch.codex.FINAL:
+            raise batch.Stop(result['reason'])
         raise batch.NoResult(result['reason'])
     if outcome not in passes[record['step']]:
         detail = result.get('gaps') or result.get('questions')

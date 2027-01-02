@@ -200,6 +200,8 @@ CALL_STOPS = {
     'model_mismatch': 'the session record does not name GPT-6 Luna',
     'credential_leak': 'the output of a call contained a login value and was discarded',
 }
+# The reviewer and fix planner report these as no_result, which would buy a second try.
+FINAL = {*CALL_STOPS, 'auth', 'invalid_profile'}
 
 
 @contextmanager

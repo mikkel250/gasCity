@@ -91,10 +91,18 @@ class Stub(BaseHTTPRequestHandler):
             Path('/tmp/received').touch()
         message = dict(type='message', id='msg_1', role='assistant', status='completed', phase='final_answer',
                        content=[dict(type='output_text', text='OK')])
-        if limited:
+        if limited and not (claims and 'exec_command' in names and not Path('/tmp/claimed').exists()):
             return self.reply(429, {'error': dict(type='usage_limit_reached', plan_type='plus', message='stub limit',
                                                   resets_at=int(time.time()) + 600)})
         response = dict(id='resp_1', model='gpt-6-luna')
+        if limited:  # The worker takes its bead first, then meets the limit in the middle of the task.
+            Path('/tmp/claimed').touch()
+            message = dict(type='function_call', name='exec_command', namespace='functions', call_id='call_1', id='fc_1',
+                           arguments=json.dumps(dict(cmd='gc hook --claim --drain-ack --json', yield_time_ms=10000)))
+            rows = [dict(type='response.created', response=response), dict(type='response.output_item.done', item=message),
+                    dict(type='response.completed', response=dict(**response, status='completed', output=[message],
+                         usage=dict(input_tokens=15, output_tokens=2, total_tokens=17)))]
+            return self.reply(200, ''.join(f'event: {row["type"]}\ndata: {json.dumps(row)}\n\n' for row in rows), 'text/event-stream')
         rows = [dict(type='response.created', response=response),
                 dict(type='response.output_item.added', item={**message, 'content': []}),
                 dict(type='response.output_text.delta', delta='OK'),
@@ -130,7 +138,8 @@ if __name__ == '__main__':
                                           refresh_token='', account_id='probe'))))
     else:
         worker = sys.argv[1] == 'worker'
-        limited = sys.argv[2:] == ['limit']  # Every model call is refused the way the service refuses a spent plan.
+        # Model calls are refused the way the service refuses a spent plan: all of them, or all after the first.
+        limited, claims = sys.argv[2:] in (['limit'], ['claim-limit']), sys.argv[2:] == ['claim-limit']
         access = json.loads(login.read_bytes())['tokens']['access_token']
         if worker:
             plant_for_worker(login.parent)

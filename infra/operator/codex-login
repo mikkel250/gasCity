@@ -62,8 +62,11 @@ def sign_in(account):
         return reading
     finally:
         if not accepted:
-            codex.finish_containers(label)
-            ask('forget', account)
+            try:
+                codex.finish_containers(label)
+                ask('forget', account)
+            except (batch.Stop, batch.NoResult, OSError, subprocess.SubprocessError):
+                print('The refused sign-in could not be deleted yet. Running this command again deletes it.', file=sys.stderr)
 
 
 def main():
