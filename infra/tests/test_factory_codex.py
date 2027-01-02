@@ -99,6 +99,8 @@ def fake_command():
                 mounts = ' '.join(a for a in args if a.startswith('type='))
                 if action == 'sessions':
                     event('sessions')
+                    if case.get('unreadable'):
+                        return subprocess.CompletedProcess((), 1, b'', b'')
                     now = int(time.time())
                     rows = [dict(type='login', account=case.get('worker_account', ACCOUNT))]
                     if case.get('limit') == 'batch' and (home / 'snapshot').exists():
@@ -452,6 +454,18 @@ class CodexRunTests(unittest.TestCase):
                     self.assertTrue(codex.explains(row, dict(dispatched=NOW), dict(markers=[hold])))
                     self.assertFalse(codex.explains(row, dict(dispatched=NOW), dict(markers=[hold, hold])))
                     self.assertFalse(codex.explains(row, dict(dispatched=NOW), dict(markers=[dict(hold, at=limits.utc(NOW - 9))])))
+
+    def test_batch_that_ended_waits_for_readable_evidence_before_it_fails(self):
+        self.invoke(*self.new, limit='batch', wait=1, unreadable=True, status=1)
+        self.assertEqual(self.tries[-1]['outcome'], 'no_result')
+        self.assertTrue((self.home / 'city').exists())
+        self.resume(limit='batch', wait=1, status=75)
+        self.assertEqual((self.outcomes('wait'), self.outcomes('launch')), (['no_result', 'paused'], ['invalidated']))
+        # Seen for the first time at the deadline, there is no second look.
+        self.setUp()
+        self.env['POLL_SECONDS'] = '5700'
+        self.invoke(*self.new, limit='batch', status=75)
+        self.assertEqual((self.count('wait'), self.outcomes('wait')), (1, ['paused']))
 
     def test_batch_that_passed_ignores_a_late_refusal(self):
         self.invoke(*self.new, limit='batch', wait=0)

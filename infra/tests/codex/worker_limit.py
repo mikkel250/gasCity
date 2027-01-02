@@ -62,7 +62,7 @@ def main():
                 Path(temp), dict(account=2, profile='codex-pilot-v1', tries=[launched]))
             run.current = dict(step='wait', outcome='running', waiting_for='launch', account=2, subscription='codex-2')
             run.tries.append(run.current)
-            run.out, run.limit_seen = Path(temp), False
+            run.out, run.limit_seen = Path(temp), False  # Set by attempt().
             soon = int(time.time()) + 900
             reading = dict(subscription='codex-2', five_hour=dict(used=100, reset=soon), seven_day=dict(used=60, reset=soon))
             began, last = time.monotonic(), None

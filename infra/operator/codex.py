@@ -299,13 +299,16 @@ def explains(row, launched, status):
                  and (kind == 'worker_wall_time_exceeded' or kind == 'cli_exit_failure' and marker.get('provider') == 'codex')))
 
 
-def check_workers(run, launched, city, status, result):
-    """One poll of a batch. Pause only for a refusal in the newest session, not for a batch that has passed."""
+def check_workers(run, launched, city, status, returncode, settled):
+    """One poll of a batch. Pause only for a refusal in the newest session, not for a batch that has passed.
+
+    settled: the batch has ended or run out of time, so there is no next poll.
+    """
     login, rows = sessions(batch.command, city)
     if login and login != launched['account_hash']:
         run.refuse('the workers\' login was changed to another account')
     newest = rows[-1] if rows else None
-    if result.returncode == 0 or newest is None or newest['state'] in (None, 'task_started'):
+    if returncode == 0 or newest is None or newest['state'] in (None, 'task_started'):
         return
     if newest['error'] != REFUSED:
         run.limit_seen = False
@@ -314,7 +317,7 @@ def check_workers(run, launched, city, status, result):
         return
     # A worker can finish its bead and only then be refused. Look twice before giving up a batch that still runs.
     first, run.limit_seen = not run.limit_seen, True
-    if result.returncode == 2 and status.get('guard') != 'hold' and (first or status.get('guard') == 'clear'):
+    if not settled and status.get('guard') != 'hold' and (first or status.get('guard') == 'clear'):
         return
     refused(run, dict(codex_error_info=REFUSED, **{key: newest[key] for key in ('session', 'started', 'at')}))
 

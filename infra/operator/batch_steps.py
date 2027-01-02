@@ -351,12 +351,12 @@ def diagnostics(run, record, *, worker=True):
         return None, []
 
 
-def wait_guard(run, result):
+def wait_guard(run, result, settled=False):
     launched = run.latest(run.current['waiting_for'])
     project = launched['project']
     status = guard_status(project + '-city-1', run)
     if run.provider == 'codex':
-        codex.check_workers(run, launched, project + '-city-1', status, result)
+        codex.check_workers(run, launched, project + '-city-1', status, result.returncode, settled)
     elif status.get('guard') == 'hold' and running_since(project) == launched['launched_at']:
         if limit := worker_evidence.held_limit(status, run.provider, launched):
             run.pause(limit)
@@ -387,7 +387,7 @@ def wait(launch_step, run):
         if result.returncode and b'pilot-run: wait interrupted' in result.stderr:
             raise NoResult('wait interrupted')
         try:
-            guard = wait_guard(run, result)
+            guard = wait_guard(run, result, settled=result.returncode != 2 or remaining <= 0)
             if result.returncode == 2 and remaining > 0:
                 continue
             guard_error = None if guard == 'clear' else Stop('guard_held')
@@ -396,6 +396,8 @@ def wait(launch_step, run):
                 continue
             guard_error = exc
         break
+    if run.provider == 'codex' and result.returncode and guard_error and not isinstance(guard_error, Stop):
+        raise guard_error  # The evidence of a limit couldn't be read, so this is not a final failure yet.
     failure = None
     if result.returncode == 2 and remaining <= 0:
         failure = 'batch_timeout'

@@ -16,8 +16,24 @@ You don't need an AI session open. The command runs by itself and stops when it'
 |---|---|---|---|
 | Claude Haiku | `--profile haiku-pilot-v1` | `claude -p '/usage'` | Claude refuses a call, or paid overage is on |
 | Cursor Auto | nothing, it's the default | Cursor dashboard | pay-as-you-go is on, or Cursor refuses a call |
+| GPT-6 Luna on ChatGPT Plus | `--profile codex-pilot-v1 --account 2` | `infra/operator/codex-login 2 --check` | Codex refuses a call, or the account has credits or isn't on Plus |
 
 Successful Haiku runs so far took 16 to 33 minutes.
+
+### Sign in to ChatGPT Plus (once per account)
+
+Only needed for GPT-6 Luna. There's room for two accounts, 1 and 2.
+
+1. In ChatGPT, signed in to that account, check that it's on Plus, has no credits, and that automatic top-up is off.
+2. Open your own Terminal, not an AI session. Paste the `cd`, `export` and `unset` lines from step 2 below, then run:
+
+   ```sh
+   python3 infra/operator/codex-login 2
+   ```
+3. Open the address it prints in a browser signed in to the **same** account, and enter the code. If ChatGPT says device codes are off, turn them on under Settings, Security.
+4. The last line should look like `account 2: plus, week 57% (resets …), 5-hour 12% (resets …), no credits`.
+
+Run it again to replace a login. It refuses an account that isn't on Plus, one with credits, and an account you already use under the other number. An earlier login then stays as it was. It also waits its turn: it stops if a factory step is running.
 
 ## 1. Write the spec
 
@@ -52,7 +68,7 @@ cd ~/coding/gasCity-run
 export DOCKER_CONTEXT=desktop-linux
 export PATH=~/.local/state/gascity/host-notes/w2/venv/bin:$PATH
 export PYTHONPATH=~/.local/state/gascity/host-notes/slice3/deps
-unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN DOCKER_HOST
+unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN DOCKER_HOST OPENAI_API_KEY CODEX_API_KEY OPENAI_BASE_URL
 git -C ~/coding/stockroom-pilot pull -q
 
 caffeinate -ims python3 infra/operator/factory-run new \
@@ -62,7 +78,7 @@ caffeinate -ims python3 infra/operator/factory-run new \
   --merge
 ```
 
-This picks Cursor Auto. Only if you want Haiku, add `--profile haiku-pilot-v1` after `new`. To look at the PR before it's merged, use `--publish` instead of `--merge`. Always do that for logins, secrets, security, database changes, big dependency upgrades or deployment. To stop before opening a PR, delete that line and the backslash on the line above it.
+This picks Cursor Auto. Only if you want Haiku, add `--profile haiku-pilot-v1` after `new`. For GPT-6 Luna, add `--profile codex-pilot-v1 --account 2` (or `1`). To look at the PR before it's merged, use `--publish` instead of `--merge`. Always do that for logins, secrets, security, database changes, big dependency upgrades or deployment. To stop before opening a PR, delete that line and the backslash on the line above it.
 
 It prints `Run` and a 16-character ID. **Keep the ID.** Leave the window open and the Mac awake.
 
@@ -98,7 +114,11 @@ A pause saves the run and exits with code 75. It costs no try. The factory never
 
 - Claude can pause automatically during planning, review or a quota check. The failed call must name a rejected window and a valid reset time. A later quota reading can't explain a failure.
 - Cursor can keep working at 100%. Its errors haven't included a structured refusal. A failed call counts as a fault. It won't restart at the reset.
-- A held worker on either provider needs a person today. The guard doesn't report structured refusals. Worker logs are for diagnosis only. The factory checks every minute. Only a complete, matching hold with its own rejection can pause the batch. After a pause it repeats the batch, not the plan.
+- A held Claude or Cursor worker needs a person today. The guard doesn't report structured refusals. Worker logs are for diagnosis only. The factory checks every minute. Only a complete, matching hold with its own rejection can pause the batch. After a pause it repeats the batch, not the plan.
+- **ChatGPT Plus** pauses when Codex itself refuses a call, in planning, in review or in a worker. A worker's refusal is seen within about three minutes. The run wakes when the spent window resets. If both are spent, it waits for the later one. If the reset can't be read, it tries again after 15 minutes. A window at 100% never stops anything by itself.
+- **ChatGPT Plus stops for good** if the account has credits, isn't on Plus or is a different account than earlier in the run, if Codex reports another model, or if the login no longer works. For the last one, run `codex-login` again and start a new run. Codex spends credits without asking, so keep them at zero.
+- A Codex run uses the account you chose. It doesn't switch to the other one.
+- At the end, a Codex run prints the week and 5-hour points it used under `cost`. Anything else you do on that account counts too. `unavailable` means a window reset during the run or a reading is missing.
 - A container from planning or review can hold the login. It is removed before the run settles. If that fails, the command says so and the next `tick` or `resume` tries again.
 - Two refusals with no new step passed between them need a person. Relaunching the same batch isn't progress. Scheduled waits and reserve pauses don't count.
 
@@ -108,7 +128,7 @@ A pause saves the run and exits with code 75. It costs no try. The factory never
 {"claude": 85, "cursor": 90}
 ```
 
-Use whole percentages from 1 to 100. Claude uses its week. Cursor uses its reported allowance period. `codex-1` and `codex-2` are accepted names only; neither runs here. Bad settings stop the command. Remove a setting or the file to run until refused. `tick` checks again and can wake a reserve pause early, never a real refusal.
+Use whole percentages from 1 to 100. Claude uses its week. Cursor uses its reported allowance period. `codex-1` and `codex-2` use their week, never the 5-hour window. Bad settings stop the command. Remove a setting or the file to run until refused. `tick` checks again and can wake a reserve pause early, never a real refusal.
 
 ## Queue a few specs
 
@@ -123,7 +143,7 @@ python3 "$factory" queue show
 python3 "$factory" tick
 ```
 
-Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. You can add and show specs while a run is active. Pick Haiku explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches the previous merge into a private Git repository. It checks the commit, both parents and the file tree before building. It doesn't change your checkout. The first item that needs help stops the queue.
+Each add copies and hashes the spec and saves its options and run ID. Repeating the same add returns the same ID. You can add and show specs while a run is active. Pick Haiku, or GPT-6 Luna and its account, explicitly on each item that needs it. Without `--merge`, the queue stops for your decision. Use `resume ID --merge` when ready. Each new item fetches the previous merge into a private Git repository. It checks the commit, both parents and the file tree before building. It doesn't change your checkout. The first item that needs help stops the queue.
 
 The queue also waits while a run you started with `new` or `resume` is unfinished. `tick` says which one. Finish that run first: let `tick` wake a paused one, and use `resume ID` for an interrupted one.
 
