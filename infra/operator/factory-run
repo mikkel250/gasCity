@@ -96,7 +96,7 @@ class Run:
             if previous and not set(passed).difference(previous['progress']):
                 reason = 'needs_person: two limits without progress: ' + reason
             self.current['progress'] = passed
-        self.current.update(limit=limit, until=limits.utc(limit['record']['resetsAt']), reason=reason)
+        self.current.update(limit=limit, until=limits.utc(limit['reset']), reason=reason)
         self.save()  # A kill before finish must not turn a recorded refusal into a spent try.
         raise batch.Pause(reason)
 

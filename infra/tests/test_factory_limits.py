@@ -37,6 +37,21 @@ class LimitTests(unittest.TestCase):
         self.assertIsNone(limits.refusal('cursor', [dict(self.event, usedPercent=100)]))
         self.assertIsNone(limits.claude_call(claude_stream('rate limit', is_error=True, used=1), 1))
 
+    def test_malformed_or_conflicting_stream_is_not_a_refusal(self):
+        data = claude_stream('quota', limits=self.event, is_error=True)
+        for stream in (data + b'{', data.replace(b'"type": "assistant"', b'"type": "assistant", "apiKeySource": "api"'),
+                       data + data, claude_stream('OK', limits=self.event)):
+            with self.subTest(stream=stream):
+                self.assertIsNone(limits.claude_call(stream, 1))
+
+    def test_rejection_record_is_independent_of_the_reset_read(self):
+        evidence = {'status': 'refused'}
+        limit = limits.checked_refusal('test', evidence, 'short', NOW + 60, {'short': 60})
+        self.assertEqual(limit['record'], evidence)
+        self.assertEqual(limit['reset'], NOW + 60)
+        self.assertIsNone(limits.checked_refusal('test', evidence, 'short', None, {'short': 60}))
+        self.assertIsNone(limits.checked_refusal('test', evidence, 'other', NOW + 1, {'short': 60}))
+
     def test_latest_rejected_window_and_paid_stop(self):
         week = dict(self.event, rateLimitType='seven_day', resetsAt=NOW + 604800, message='not evidence')
         limit = limits.refusal('claude', [week, self.event])
