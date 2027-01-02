@@ -21,14 +21,14 @@ Haiku therefore needs to be ready by item 16. It must not delay items 4 to 15.
 
 ### Switching rules
 
-**During development (owner, December 29, 2026):** [Model runs and dispatch](../../AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` decides which model a new run starts on, in place of rules 1 and 4. The other rules still apply, including the 85% limit in rule 6. No live Haiku batch runs before the live `help` pilot (H6) has passed.
+**During development (owner, December 29, 2026):** [Model runs and dispatch](../../AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` decides which model a new run starts on, in place of rules 1 and 4. The other rules still apply, except where charter §4.1 item 10 now lets `factory-run` wait, resume or continue on another Codex account (owner, January 2, 2027). No live Haiku batch runs before the live `help` pilot (H6) has passed.
 
 1. The host may start **new** runs on Haiku when Cursor reports a quota error, or when a Cursor allowance that Composer uses is at 95% or more.
 2. Never switch inside a run. A stopped Composer run stays recorded as blocked; its work starts again as a new run with its own ID.
 3. A batch uses one profile from start to finish. Results from two profiles are never pooled.
 4. Switch back for the next batch after Cursor resets.
 5. Haiku quota errors pause dispatch. There is no third fallback and no move to a larger model.
-6. Pause Haiku dispatch when Claude reaches 85% of the weekly limit (owner, January 1, 2027; it was 75%), so the host session can keep working. Paid overage stays off.
+6. Pause Haiku dispatch when Claude reaches 85% of the weekly limit, so the host session can keep working. This is a temporary setting in `stop-percent.json`, not part of the factory (owner, January 2, 2027). Paid overage stays off.
 
 ### Work
 
