@@ -177,8 +177,8 @@ def read_stream(data):
             if isinstance(event, dict):
                 events.append(event)
             elif match := CONTENT_LINE.match(line.lstrip()):
-                # A cut-off tool event still rules out accepting the stream.
-                if match[1] in TOOL_EVENTS:
+                # Preserve a cut-off tool or final assistant event; never fall back to an earlier answer.
+                if match[1] in (*TOOL_EVENTS, 'assistant'):
                     events.append({'type': match[1]})
             else:
                 other.append(line)
@@ -234,7 +234,7 @@ def packet_lookup(event):
     if key not in fields or not args.keys() <= fields[key]:
         return False
     path = args.get('targetDirectory' if key == 'globToolCall' else 'path')
-    if not isinstance(path, str) or not path or '..' in Path(path).parts or '\x00' in path:
+    if not isinstance(path, str) or not re.fullmatch(r'[A-Za-z0-9_./-]+', path) or '..' in Path(path).parts:
         return False
     # Relative paths start in /review. Glob patterns must not redirect the search.
     pattern = args.get('globPattern', args.get('glob', '*'))
@@ -318,6 +318,7 @@ def attempt(args, prompt_file, output, number, record, previous):
             raise Failed('model_missing')
         text = last_message(events)
         if (text is None or result.get('subtype') != 'success' or result.get('is_error') is not False
+                or not isinstance(result.get('result'), str) or not result['result'].endswith(text)
                 or events[-1] is not result):
             raise Failed('cli_error')
         output_json = review_findings.parse(text)

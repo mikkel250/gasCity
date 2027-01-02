@@ -99,16 +99,40 @@ class ReviewStepsTests(unittest.TestCase):
                          calls.digest((self.first / 'whole/findings.json').read_bytes()))
         self.assertNotIn('TRAP-TEXT', (self.work / 'prompt-1.txt').read_text())
 
-    def test_split_requires_every_packet_even_if_first_clean(self):
+    def split(self):
         for path in ('internal/ledger/hold.go', 'internal/render/render.go'):
             with (self.repo / path).open('a') as f:
                 f.write('// ' + 'x' * 30000)
         self.original = self.commit(self.bundle)
+
+    def test_split_requires_every_packet_even_if_first_clean(self):
+        self.split()
         actual = self.start(answered(requirements=['R1', 'R2']), dict(step(), stderr='quota exceeded', exit=1))
         self.assertEqual((actual['outcome'], actual['reason']), ('no_result', 'provider_error'))
         receipt = json.loads((self.first / 'outcome.json').read_bytes())
         self.assertEqual(receipt['packets_expected'], 2)
         self.assertNotEqual(receipt['outcome'], 'clean')
+
+    def test_split_refusal_stops_before_a_later_provider_failure(self):
+        for answer, outcome in [(answered(status='cannot_review', status_reason='Not enough context', coverage=[]),
+                                 'cannot_review'), (answered(fixture.finding(), requirements=['R1', 'R2']), 'needs_person')]:
+            with self.subTest(outcome):
+                self.setUp()
+                self.split()
+                result = self.start(answer, dict(step(), stderr='quota exceeded', exit=1))
+                self.assertEqual(result['outcome'], outcome)
+                self.assertFalse((self.work / 'prompt-2.txt').exists())
+
+    def test_unresolved_requirement_blocks_fix_even_in_saved_first_review(self):
+        coverage = fixture.answer()['coverage']
+        coverage[0]['result'] = 'not_met'
+        result = self.start(answered(fixture.finding(repro=fixture.REPRO), coverage=coverage))
+        self.assertEqual((result['outcome'], result['reason']), ('cannot_review', 'unresolved_requirement'))
+        path = self.first / 'outcome.json'
+        path.write_text(json.dumps(dict(json.loads(path.read_bytes()), outcome='fix_needed')))
+        with mock.patch.object(steps.fix_planner, 'plan') as plan:
+            self.assertEqual(self.plan_fix()['reason'], 'invalid_review')
+            plan.assert_not_called()
 
     def test_missing_bead_cannot_shrink_the_expected_set(self):
         build = packet.build
