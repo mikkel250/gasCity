@@ -2103,7 +2103,9 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
              lambda: self.x('sh', '-c', "grep -rl '\"last_agent_message\":\"OK\"' ~/.codex/sessions || :"), seconds=180)
         self.x('sh', '-ec', 'test -f /tmp/received; test ! -f /tmp/rejected; test ! -f /tmp/mcp-started; test ! -w ~/.codex/auth.json')
         self.x('sh', '-ec', '''test ! -e /tmp/redirected; test ! -e ~/.codex/.env
-            cmp /opt/factory/gc-codex-config.toml ~/.codex/config.toml
+            # The CLI itself appends to this file after it has read it.
+            head -c "$(stat -c %s /opt/factory/gc-codex-config.toml)" ~/.codex/config.toml | cmp /opt/factory/gc-codex-config.toml -
+            if grep -q planted ~/.codex/config.toml; then exit 1; fi
             cd /factory/pilot-seats/test-author/.codex; test "$(ls -A)" = hooks.json; cmp /opt/factory/gc-codex-hooks.json hooks.json
             # The seat that has not started yet still holds the planted settings, so they were there to be refused.
             grep -q planted ../../implementer/.codex/config.toml''')
