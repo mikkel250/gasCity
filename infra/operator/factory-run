@@ -493,6 +493,28 @@ def new(args):
     return run
 
 
+def only_run(name=None):
+    """One unfinished run at a time, so none can block another's cleanup, factory or merge."""
+    for journal in sorted(ROOT.glob('*/run.json')):
+        other = journal.parent.name
+        if other != name and re.fullmatch('[a-f0-9]{16}', other):
+            data = queue.read(journal)
+            if data.get('automatic') and queue.unfinished(data):
+                raise batch.Stop(f'run {other} is unfinished; resume it, or park it if it is paused or interrupted')
+
+
+def park(path, data):
+    """Set a settled run aside. Its steps stay, and resume picks it up again."""
+    last = data['tries'][-1] if data['tries'] else {}
+    if data.get('summary', {}).get('outcome') not in ('paused', 'no_result'):
+        raise batch.Stop('only a paused or interrupted run can be parked')
+    if last['step'] in ('merge', 'sync-fork'):
+        raise batch.Stop('this run may have merged its PR; resume it')
+    batch.remove_one_shots(last)
+    batch.down(last.get('project'))
+    Run(path, data).summary('parked', last['reason'])
+
+
 def needs_person(path, data, queued):
     summary = data.get('summary', {})
     outcome = summary.get('outcome')
@@ -512,23 +534,12 @@ def due(path, data, queued, stops):
     if needs_person(path, data, queued):
         return False
     outcome = data.get('summary', {}).get('outcome')
-    if outcome in ('merged', 'open_pr', 'ready to publish'):
+    if outcome in ('merged', 'open_pr', 'ready to publish', 'parked'):
         return False
     if not data['tries']:
         return True
     last = data['tries'][-1]
     return last['outcome'] != 'paused' or not outcome or limits.due(last, stops)
-
-
-def waits_for(data, items):
-    """Does this run wait for the factory of an unfinished queue item? Then that item must go first."""
-    reason = data.get('summary', {}).get('reason') or ''
-    for item in items:
-        owner = queue.read(ROOT / item['id'] / 'run.json')
-        if owner and queue.unfinished(owner) and any(
-                t.get('project') and reason.startswith(f"waiting for {t['project']}-city-1,") for t in owner['tries']):
-            return True
-    return False
 
 
 def next_work():
@@ -542,7 +553,7 @@ def next_work():
         if path.name in ids or not re.fullmatch('[a-f0-9]{16}', path.name):
             continue
         data = queue.read(journal)
-        if not data.get('automatic') or waits_for(data, items):
+        if not data.get('automatic'):
             continue
         if due(path, data, False, stops):
             return path, data, None, None
@@ -614,10 +625,12 @@ def main():
         command.add_argument('--base', required=command is start,
                              type=batch.runner.pattern(batch.runner.COMMIT, 'a full commit SHA'))
     resume = commands.add_parser('resume', allow_abbrev=False)
+    parked = commands.add_parser('park', allow_abbrev=False)
     for command in (start, add, resume):
         command.add_argument('--publish', action='store_true')
         command.add_argument('--merge', action='store_true', help='publish, merge and fast-forward the fork')
-    resume.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
+    for command in (resume, parked):
+        command.add_argument('id', type=batch.runner.pattern(re.compile('[a-f0-9]{16}'), 'a run ID'))
     args = parser.parse_args()
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, signal.default_int_handler)
@@ -648,12 +661,17 @@ def main():
                 queue.show(ROOT)
             return 0
         if args.command == 'new':
+            only_run()
             run = new(args)
         else:
             path = ROOT / args.id
             data = queue.read(path / 'run.json')
             if not data:
                 raise batch.Stop('run not started or not found')
+            if args.command == 'park':
+                park(path, data)
+                return 0
+            only_run(args.id)
             data['automatic'] = True
             if args.merge:
                 data['merge'] = True

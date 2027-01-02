@@ -207,7 +207,8 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.events().count('read-pr '), 2)
 
     def standalone(self):
-        path, = (p for p in self.root.glob('*/run.json') if p.parent.name not in [item['id'] for item in self.queue()])
+        queued = [item['id'] for item in self.queue()] if (self.root / 'queue.json').exists() else []
+        path, = (p for p in self.root.glob('*/run.json') if p.parent.name not in queued)
         return path, json.loads(path.read_bytes())
 
     def test_queue_waits_for_an_unfinished_standalone_run(self):
@@ -231,16 +232,43 @@ class TickTests(unittest.TestCase):
                 self.invoke('tick')
                 self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
 
-    def test_started_queue_item_also_waits_for_a_standalone_run(self):
+    def test_one_unfinished_run_at_a_time(self):
         self.env['TEST_HAIKU'] = '1'
         haiku = ['--profile', 'haiku-pilot-v1']
         self.invoke(*self.first, *haiku)
         self.invoke('tick', mode='plan-limit', status=75)
-        self.advance(300)
-        self.invoke(*self.new, *haiku, mode='plan-limit', status=75)
-        self.advance(400)  # Only the queue item's pause is over.
-        self.assertIn('Queue waits for run', self.invoke('tick'))
-        self.assertEqual(self.run_state()['summary']['outcome'], 'paused')
+        before = self.events()
+        self.assertIn('is unfinished', self.invoke(*self.new, *haiku, status=1))
+        self.assertEqual(self.events(), before)
+        self.assertEqual(len(list(self.root.glob('*/run.json'))), 1)
+        self.advance()
+        self.invoke('tick')
+        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
+
+    def test_resume_refuses_while_another_run_is_unfinished(self):
+        self.invoke(*self.new, mode='blocked', status=1)
+        path, _ = self.standalone()
+        self.invoke(*self.first)
+        self.invoke('tick', mode='interrupt-wait', status=1)
+        self.assertIn('is unfinished', self.invoke('resume', path.parent.name, status=1))
+
+    def test_parked_run_frees_the_factory_and_can_be_resumed(self):
+        self.invoke(*self.new, '--merge', mode='interrupt-wait', status=1)
+        path, _ = self.standalone()
+        before = len(self.events())
+        self.invoke('park', path.parent.name)
+        self.assertTrue([call for call in self.events()[before:] if call.startswith('down gascity-frun-')])
+        self.assertEqual(self.standalone()[1]['summary']['outcome'], 'parked')
+        self.invoke('tick')  # It no longer wakes by itself.
+        self.assertEqual(self.standalone()[1]['summary']['outcome'], 'parked')
+        self.assertIn('only a paused', self.invoke('park', path.parent.name, status=1))
+        self.invoke('resume', path.parent.name)
+        self.assertEqual(self.standalone()[1]['summary']['outcome'], 'merged')
+
+    def test_a_possible_merge_cannot_be_parked(self):
+        self.invoke(*self.first)
+        self.invoke('tick', mode='lost-response', status=1)
+        self.assertIn('may have merged', self.invoke('park', self.queue()[0]['id'], status=1))
 
     def test_finished_or_failed_standalone_run_does_not_hold_the_queue(self):
         self.invoke(*self.new, mode='blocked', status=1)
@@ -266,15 +294,6 @@ class TickTests(unittest.TestCase):
         self.assertEqual(self.run_state()['summary']['outcome'], 'paused')
         self.invoke('tick')
         self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
-
-    def test_standalone_run_waiting_for_a_queue_items_factory_lets_it_finish(self):
-        self.invoke(*self.first)
-        self.invoke('tick', mode='interrupt-wait', status=1)
-        self.assertIn('waiting for gascity-frun-', self.invoke(*self.new, status=75))
-        self.invoke('tick')
-        self.assertEqual(self.run_state()['summary']['outcome'], 'merged')
-        self.invoke('tick')
-        self.assertEqual(self.standalone()[1]['summary']['outcome'], 'ready to publish')
 
     def test_clear_drops_a_failed_queue_and_accepts_a_new_base(self):
         self.assertIn('empty', self.invoke('queue', 'clear'))

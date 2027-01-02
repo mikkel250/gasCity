@@ -127,6 +127,8 @@ Each add copies and hashes the spec and saves its options and run ID. Repeating 
 
 The queue also waits while a run you started with `new` or `resume` is unfinished. `tick` says which one. Finish that run first: let `tick` wake a paused one, and use `resume ID` for an interrupted one.
 
+Only one run can be unfinished at a time. `new` and `resume` refuse while another one is. To free the factory before a paused or interrupted run is done, use `park ID`. It stops that run's factory and keeps its finished steps. `tick` leaves a parked run alone until you use `resume ID`. If a parked run belongs to the queue, the queue stops there.
+
 **Start the queue again.** Once every item has merged, just add the next spec with a new `--base`. If an item failed or needs a person, clear the queue first:
 
 ```sh
