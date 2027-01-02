@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline: a corrupt payload must never reach install on either architecture.
+# Offline: neither a corrupt archive nor a corrupt bin/codex in an accepted archive may reach install, on either architecture.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 fixture=$(mktemp -d)
@@ -29,15 +29,31 @@ exec shasum -a 256 -c
 SH
     chmod +x "$fixture/sha256sum"
 fi
-chmod +x "$fixture/curl" "$fixture/install"
+# Accepts any archive, and leaves every other file to the real check.
+mkdir "$fixture/accept-archive"
+cat > "$fixture/accept-archive/sha256sum" <<'SH'
+#!/bin/sh
+line=$(cat)
+case "$line" in *'  codex.tar.gz') exit 0 ;; esac
+PATH=${PATH#*:}
+printf '%s\n' "$line" | sha256sum "$@"
+SH
+cat > "$fixture/accept-archive/tar" <<'SH'
+#!/bin/sh
+mkdir bin && printf 'corrupt fixture\n' > bin/codex
+SH
+chmod +x "$fixture/curl" "$fixture/install" "$fixture"/accept-archive/*
 for pair in amd64:x86_64 arm64:aarch64; do
-    if FIXTURE=$fixture PATH="$fixture:$PATH" \
-        sh infra/install-tools.sh "${pair%:*}" codex > "$fixture/out" 2>&1; then
-        echo "Corrupt Codex download was accepted for ${pair%:*}" >&2
-        exit 1
-    fi
-    grep -q 'codex.tar.gz: FAILED' "$fixture/out"
-    test ! -e "$fixture/install-called"
+    for corrupt in codex.tar.gz bin/codex; do
+        tools=$fixture:$PATH
+        [[ $corrupt == codex.tar.gz ]] || tools=$fixture/accept-archive:$tools
+        if FIXTURE=$fixture PATH=$tools sh infra/install-tools.sh "${pair%:*}" codex > "$fixture/out" 2>&1; then
+            echo "Corrupt $corrupt was accepted for ${pair%:*}" >&2
+            exit 1
+        fi
+        grep -q "$corrupt: FAILED" "$fixture/out"
+        test ! -e "$fixture/install-called"
+    done
     test "$(cat "$fixture/url")" = "https://github.com/openai/codex/releases/download/rust-v0.180.0/codex-package-${pair#*:}-unknown-linux-musl.tar.gz"
 done
 printf 'Codex checksum refusal passed for amd64 and arm64\n'
