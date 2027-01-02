@@ -17,6 +17,15 @@ any rule above that says otherwise:
   red.missing_symbols, only in the package of this bead's test file.
 - Always use "cli_changes": [], even if a schema example shows otherwise.
   State the changed commands in criteria. No protected path approvals.
+- Give expected output exactly, each output line on a line of its own. Put
+  nothing else on that line: no full stop, semicolon, quotes or list number
+  that the program does not print. A test copies it as it stands, so a stray
+  full stop makes a test that no correct program can pass. If the program
+  itself prints a number or prefix before each line, as in "3: TEXT", say so
+  in words. Compare every expected line with the existing tests and README.
+- For every bead tested in internal/cli, list under "reads" the symbol run in
+  internal/cli/cli_test.go and the symbol Run in internal/cli/cli.go. The test
+  author may not search the source for the function to call.
 - State each criterion with command arguments, standard input, exit status,
   standard output and standard error, not Go calls: never write a call such as
   run([]string{"X"}, &out, &errOut). Write arguments as plain words, such as:

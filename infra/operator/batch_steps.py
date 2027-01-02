@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import uuid
 
+from infra.operator import haiku
 from infra.planner import preflight, runner
 from infra.reviewer import fix_planner
 from infra.oracle import export_candidate
@@ -20,12 +21,16 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTEXT = 'desktop-linux'
 IMAGE = 'sha256:e49cbca3fa551da0b6fee92aecad6c6fdb71e2d0f34cba2b51c505b0e5123967'
 LOGIN_VOLUME = 'gascity-factory-auto-v5_city-home'
-PROFILE, MODEL = 'auto-pilot-v1', 'auto'
+PROFILE = 'auto-pilot-v1'
 TOOLS = '/opt/factory/pilot-workflow'
 
 
 class Stop(Exception):
     """A result. Resume must show it, not try again."""
+
+
+class Pause(Exception):
+    """Resume after the weekly quota resets, without spending a try."""
 
 
 class NoResult(Exception):
@@ -67,7 +72,7 @@ def docker(*args, **kwargs):
 def running_since(project):
     result = command('docker', 'inspect', '--format', '{{json .State}}', project + '-city-1', check=False)
     if result.returncode:
-        if b'No such' in result.stderr:  # Compose may have died before creating the container.
+        if re.search(rb'\bno such (object|container)\b', result.stderr, re.I):
             return None
         raise NoResult(f'cannot inspect {project}')
     state = parse(result.stdout, 'factory_unhealthy')
@@ -81,6 +86,12 @@ def running_since(project):
 def stop(project):
     if project and running_since(project):
         docker('stop', '-t', '60', project + '-city-1')
+
+
+def down(project):
+    if project:
+        # Remove the city (including its login) and default network, never the volumes.
+        docker('compose', '-p', project, '-f', 'compose.yaml', 'down')
 
 
 def contain(record):
@@ -116,8 +127,39 @@ def exclusive(city=None):
             raise Stop(f'factory_unhealthy: {name} already running')
 
 
-def subscription(city=None):
-    """The image has no usage command. Match both logins privately before using host usage."""
+def claude_quota(image):
+    """Use the factory login for the probe, not the account signed in on the host."""
+    name = f'gascity-planner-{uuid.uuid4().hex}'
+    args = [*runner.cli_arguments(runner.HAIKU_MODEL), 'Reply OK']
+    probe = runner.container_command(name, image, 'bridge', args, entrypoint=runner.CLAUDE)
+    with tempfile.TemporaryDirectory() as temp:
+        out = Path(temp) / 'quota.jsonl'
+        try:
+            status = runner.run_container(probe, name, out, Path(temp) / 'stderr', 60)
+            stream = runner.read_claude_stream(out.read_bytes())
+            limits = stream['limits']
+            if not limits:
+                raise NoResult('Claude quota check returned no rate_limit_event')
+            if any(info.get('isUsingOverage') is not False or info.get('overageStatus') != 'rejected'
+                   for info in limits):
+                raise Stop('Claude paid overage is in use or not disabled')
+            runner.judge_claude(stream, status)
+        except runner.Refused as exc:
+            raise NoResult(f'Claude quota check failed: {exc}') from None
+    windows = limits[-1].get('unifiedWindows')
+    week = windows.get('seven_day') if isinstance(windows, dict) else None
+    used = week.get('utilization') if isinstance(week, dict) else None
+    if type(used) not in (float, int) or not 0 <= used <= 1:
+        raise NoResult('Claude weekly usage is missing or unreadable')
+    if used >= 0.85:
+        raise Pause('Claude weekly usage is at or above 85%')
+
+
+def subscription(run, city=None):
+    """Check the selected subscription before planning, review or worker dispatch."""
+    if run.haiku:
+        return claude_quota(run.image)
+    # The Cursor image has no usage command. Match both logins privately before using host usage.
     def login(*args):
         status = command(*args, check=False)
         accounts = re.findall(rb'(?m)^\s*(?:\xe2\x9c\x93\s*)?Logged in as ([^\s@]+@[^\s@]+)\s*$',
@@ -147,14 +189,15 @@ def subscription(city=None):
 
 def plan(run):
     exclusive()
-    if docker('image', 'inspect', '--format', '{{.Id}}', IMAGE) != IMAGE:
+    if docker('image', 'inspect', '--format', '{{.Id}}', run.image) != run.image:
         raise Stop('factory_unhealthy: wrong image')
-    subscription()
+    subscription(run)
     out = run.out / 'planner'
     spec = run.file('seed', 'spec.md')
     base = run.latest('seed')['seed']
     args = ['--run-mode', '--repo', str(spec.parent / 'seed.git'), '--base-commit', base, '--spec', str(spec),
-            '--image', IMAGE, '--login-volume', LOGIN_VOLUME, '--timeout-seconds', '900', '--output', str(out)]
+            '--image', run.image, *([] if run.haiku else ['--login-volume', LOGIN_VOLUME]),
+            '--timeout-seconds', '900', '--output', str(out)]
     with (run.out / 'planner.log').open('w') as log, redirect_stdout(log), redirect_stderr(log):
         try:
             status = runner.main(args)
@@ -165,7 +208,7 @@ def plan(run):
     if record.get('outcome') == 'refused':
         reason = record.get('reason')
         if reason in ('cli_failed', 'timeout', 'docker_failed', 'setup_failed', 'cleanup_failed', 'no_result',
-                      'interrupted', 'output_limit'):
+                      'provider_error', 'interrupted', 'output_limit'):
             raise NoResult(reason)
         raise Stop(f'plan_refused: {reason}')
     path = (out / 'plan.json').rename(run.out / 'plan.json')
@@ -173,17 +216,29 @@ def plan(run):
     if status == 3 and record.get('outcome') == 'blocked':
         raise Stop('plan_blocked: ' + json.dumps(proposal.get('questions')))
     if (status or record.get('outcome') != 'ready' or proposal.get('status') != 'ready'
-            or record.get('profile') != PROFILE or record.get('requested_model') != MODEL
+            or record.get('profile') != run.profile or record.get('requested_model') != run.model
             or record.get('plan_sha256') != digest(path) or proposal.get('base_commit') != base
             or proposal.get('spec_sha256') != digest(spec)):
         raise Stop('plan_refused: planner record does not match the request')
 
 
-def up(project, out):
-    docker('compose', '-p', project, '-f', 'compose.yaml', '-f', 'infra/compose-qualified.yaml', 'up',
-           '--no-build', '--no-recreate', '--pull', 'never', '-d', '--wait', '--wait-timeout', '240', 'city',
-           timeout=300, output=out / 'up.log')
-    if docker('inspect', '-f', '{{.Image}}', project + '-city-1') != IMAGE:
+def up(project, run):
+    if run.haiku:
+        try:
+            result = command('infra/operator/claude-factory-up', project, run.image, timeout=300, check=False)
+            failure = f'exited {result.returncode}' if result.returncode else None
+        except subprocess.TimeoutExpired as exc:
+            result, failure = exc, 'timed out'
+        if failure:
+            data = (result.stdout or b'') + b'\n' + (result.stderr or b'')
+            with (run.out / 'up.log').open('xb') as log:  # factory-run sets umask 077
+                log.write(re.sub(rb'sk-ant-[A-Za-z0-9_-]+', b'[masked]', data))
+            raise NoResult(f'claude-factory-up {failure}; see up.log')
+    else:
+        docker('compose', '-p', project, '-f', 'compose.yaml', '-f', 'infra/compose-qualified.yaml', 'up',
+               '--no-build', '--no-recreate', '--pull', 'never', '-d', '--wait', '--wait-timeout', '240', 'city',
+               timeout=300, output=run.out / 'up.log')
+    if docker('inspect', '-f', '{{.Image}}', project + '-city-1') != run.image:
         raise Stop('factory_unhealthy: wrong image')
 
 
@@ -197,18 +252,20 @@ def launch(seed_step, plan_step, run):
         raise Stop('factory_unhealthy: project already exists')
     run.current.update(project=project)
     run.save()
-    up(project, run.out)
+    up(project, run)
     inside = ('exec', '-w', '/factory/city', city)
     profile = parse(docker(*inside, 'python3', '-I', TOOLS + '/validate-profile.py', output=run.out / 'profile.json'),
                     'factory_unhealthy: invalid profile')
-    if (profile.get('profile'), profile.get('requested_model'), profile.get('provider')) != (PROFILE, MODEL, 'cursor'):
+    if (profile.get('profile'), profile.get('requested_model'), profile.get('provider')) != (
+            run.profile, run.model, run.provider):
         raise Stop('factory_unhealthy: wrong profile')
     docker(*inside, 'gc', 'doctor', '--check', 'config-valid,config-refs,config-semantics,controller',
            output=run.out / 'doctor.txt')
-    docker('run', '--rm', '--pull', 'never', '--network', 'none', '--user', '0', '--entrypoint', 'sh',
-           '--label', f'org.gascity.planner.pid={os.getpid()}', '-v', LOGIN_VOLUME + ':/from:ro',
-           '-v', project + '_city-home:/to', IMAGE, '-ec', 'umask 077; mkdir -p /to/.config/cursor; '
-           'cp /from/.config/cursor/auth.json /to/.config/cursor/auth.json; chown -R 10001:10001 /to/.config')
+    if not run.haiku:
+        docker('run', '--rm', '--pull', 'never', '--network', 'none', '--user', '0', '--entrypoint', 'sh',
+               '--label', f'org.gascity.planner.pid={os.getpid()}', '-v', LOGIN_VOLUME + ':/from:ro',
+               '-v', project + '_city-home:/to', IMAGE, '-ec', 'umask 077; mkdir -p /to/.config/cursor; '
+               'cp /from/.config/cursor/auth.json /to/.config/cursor/auth.json; chown -R 10001:10001 /to/.config')
     upload = docker(*inside, 'sh', '-ec', 'mkdir -p /factory/pilot-runs; mktemp -d /factory/pilot-runs/.seed-XXXXXXXX')
     for path in files:
         docker('exec', '-i', city, 'sh', '-c', 'cat > "$1"', '_', f'{upload}/{path.name}', data=path.read_bytes())
@@ -221,8 +278,8 @@ def launch(seed_step, plan_step, run):
     if prepared.returncode or not re.fullmatch('run-[a-zA-Z0-9]+', pilot):
         raise Stop('prepare_refused')
     exclusive(city)
-    subscription(city)
-    check_guard(city, run.out)
+    subscription(run, city)
+    check_guard(city, run)
     since = running_since(project)
     if not since:
         raise NoResult('factory_unhealthy: city stopped before launch')
@@ -235,8 +292,9 @@ def launch(seed_step, plan_step, run):
         raise NoResult('launch interrupted')
 
 
-def check_guard(city, out):
-    guard = command('docker', 'exec', city, TOOLS + '/cursor-guard', 'status', output=out / 'guard.json', check=False)
+def check_guard(city, run):
+    guard = command('docker', 'exec', city, f'{TOOLS}/{run.provider}-guard', 'status',
+                    output=run.out / 'guard.json', check=False)
     if not guard.stdout and guard.returncode:
         raise NoResult('guard unavailable')
     if parse(guard.stdout, 'guard_held').get('guard') != 'clear' or guard.returncode:
@@ -266,7 +324,7 @@ def wait(launch_step, run):
         if failure == 'batch_failed':
             lines = [line for line in report.stdout.decode(errors='replace').splitlines() if ' attempt ' in line]
             failure += ': ' + (lines[-1] if lines else 'see report.txt')
-        check_guard(project + '-city-1', run.out)
+        check_guard(project + '-city-1', run)
     except (Stop, NoResult, KeyboardInterrupt, OSError, subprocess.SubprocessError):
         if not failure:
             raise
@@ -286,7 +344,7 @@ def verify(run, launch_step, plan_path, base):
     snapshot = parse(text[-1] if text else b'', 'chain_mismatch')
     if not running_since(project):
         exclusive()
-        up(project, run.out)  # A previous collection may have stopped the factory for the snapshot.
+        up(project, run)  # A previous collection may have stopped the factory for the snapshot.
     result = command('docker', 'exec', city, 'pilot-run', 'verify', launched['pilot'],
                      output=run.out / 'chain.json', timeout=4 * 3600, check=False)
     if result.returncode and b'pilot-run:' not in result.stderr:
@@ -298,7 +356,7 @@ def verify(run, launch_step, plan_path, base):
     plan_data = parse(plan_path.read_bytes(), 'chain_mismatch')
     beads = list(preflight.ordered_ancestors({b['id']: b for b in plan_data['beads']}))
     stages = [(bead, stage) for bead in beads for stage in ('red', 'green')]
-    bound = dict(base=base, profile=PROFILE, config_sha256=snapshot.get('config_sha256'), plan_sha256=digest(plan_path))
+    bound = dict(base=base, profile=run.profile, config_sha256=snapshot.get('config_sha256'), plan_sha256=digest(plan_path))
     if (result.returncode or 'replay' in snapshot or snapshot.get('run') != launched['pilot']
             or snapshot.get('main') != main or not runner.COMMIT.fullmatch(main)
             or not re.fullmatch('[a-f0-9]{64}', str(bound['config_sha256']))
@@ -318,7 +376,7 @@ def export(run, base, candidate):
     run.current['snapshot'] = str(target)
     run.save()
     command('bash', ROOT / 'infra/operator/volume-snapshot.sh', '--context', CONTEXT, '--project', project,
-            '--archive-image', IMAGE, '--backup-dir', target, timeout=2100, output=run.out / 'snapshot.txt')
+            '--archive-image', run.image, '--backup-dir', target, timeout=2100, output=run.out / 'snapshot.txt')
     manifest = parse((target / 'manifest.json').read_bytes(), 'snapshot_mismatch')
     archive = target / 'city-data.tar.gz'
     checksum = digest(archive)

@@ -55,6 +55,9 @@ Rules for beads:
 - At most 3 production files per bead. List every production file it may change.
   A file you leave out cannot be edited.
 - Put test files in "test_files", never in "files".
+- For every bead tested in internal/cli, list under "reads" the symbol run in
+  internal/cli/cli_test.go and the symbol Run in internal/cli/cli.go. The test
+  author may not search the source for the function to call.
 - If two beads change the same file, one must depend on the other.
 - If a bead uses something an earlier bead creates, list the exact Go
   declaration in "produces" of the earlier bead and "consumes" of the later one.

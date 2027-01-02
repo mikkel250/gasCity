@@ -44,6 +44,7 @@ def _prompt(first, spec, seed, paths, declarations):
 
 def _ask(staging, sealed, prompt, number, output, previous, record, login_volume):
     model = record['model']
+    claude = model == runner.HAIKU_MODEL
 
     def is_plan(text):
         return '"triage"' in text and '"plan"' in text
@@ -57,10 +58,13 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
 
     def launch(name, stdout, stderr):
         command = runner.container_command(name, record['image'], record['network'],
-                                           [*runner.cli_arguments(model), prompt], staging, login_volume)
+                                           [*runner.cli_arguments(model, read=True), prompt], staging, login_volume,
+                                           entrypoint=runner.CLAUDE if claude else runner.CLI)
         try:
             status = runner.run_container(command, name, stdout, stderr, record['timeout'])
         except runner.Refused as exc:
+            if claude:
+                raise calls.Failed(exc.reason, stop=True, detail=exc.detail) from None
             if exc.reason in ('output_limit', 'docker_failed'):
                 review.check_provider(diagnostic(stdout, runner.STREAM_LIMIT), diagnostic(stderr, runner.STDERR_LIMIT),
                                       None, is_plan, {}, runner.token_counts)
@@ -72,6 +76,8 @@ def _ask(staging, sealed, prompt, number, output, previous, record, login_volume
         return status
 
     def judge(data, errors, status, entry):
+        if claude:
+            return review.claude_answer(data, errors, status, is_plan, entry, tools=runner.READ_TOOLS)
         stream = runner.read_stream(data)
         models = stream['models']
         entry['reported_model'] = models[0] if models else None
@@ -100,10 +106,13 @@ def _check(text, first, spec, seed, checkout, work):
         for run_mode in (False, True):
             preflight.preflight_schema2(result.plan, checkout, result.spec, plan_sha256=runner.sha256(data),
                                         input_paths=[plan_path] if run_mode else [plan_path, spec_path], run_mode=run_mode)
+        if fault := runner.entry_point_error(result.plan):
+            raise ValueError(fault)
     return result
 
 
-def plan(first, spec, repo, candidate, output, record, *, image, login_volume, network='bridge', timeout=600, previous=()):
+def plan(first, spec, repo, candidate, output, record, *, image, login_volume, network='bridge', timeout=600,
+         previous=(), expected_model=None):
     """Return a checked FixPlan or raise calls.Failed. The caller checks lineage and owns the try directory."""
     try:
         output = Path(output).resolve(strict=True)
@@ -111,7 +120,7 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
     except (OSError, RuntimeError):
         raise calls.Failed('invalid_arguments') from None
     if (not runner.COMMIT.fullmatch(candidate) or not runner.IMAGE_ID.fullmatch(image)
-            or not runner.VOLUME.fullmatch(login_volume) or network not in ('bridge', 'none')
+            or (login_volume is not None and not runner.VOLUME.fullmatch(login_volume)) or network not in ('bridge', 'none')
             or type(timeout) is not int or not 1 <= timeout <= 3600 or inside):
         raise calls.Failed('invalid_arguments')
     if first.name != 'first' or not first.usable or not any(f['fixable'] for f in first.findings):
@@ -141,7 +150,10 @@ def plan(first, spec, repo, candidate, output, record, *, image, login_volume, n
                 raise calls.Failed('prompt_too_large')
             sealed = runner.tree_digest(staging)
             record['profile'], record['model'] = runner.planner_profile(image, output)
-            record['cli_version'] = runner.cli_version(image, output)
+            runner.check_login(record['model'], login_volume)
+            if expected_model is not None and record['model'] != expected_model:
+                raise calls.Failed('model_mismatch', stop=True)
+            record['cli_version'] = runner.cli_version(image, output, record['model'])
             for number in (1, 2):
                 text = _ask(staging, sealed, prompt, number, output, previous, record, login_volume)
                 entry = record['attempts'][-1]

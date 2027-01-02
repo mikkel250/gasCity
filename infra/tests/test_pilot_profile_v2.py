@@ -687,16 +687,19 @@ class HaikuValidator(ValidatorCase):
         self.assertEqual(self.asked, [('config', 'show'), ('config', 'explain', '--provider', 'claude', '--json'),
                                       ('config', 'explain', '--provider', 'cursor', '--json')])
 
-    def test_differs_from_the_composer_profile_only_in_the_worker_route(self):
+    def test_differs_from_the_composer_profile_only_in_worker_and_planner_routes(self):
         composer = json.loads(PROFILE.read_text())
-        self.assertEqual({key for key in composer if composer[key] != self.profile[key]}, {'name', 'provider', 'roles'})
+        self.assertEqual({key for key in composer if composer[key] != self.profile[key]},
+                         {'name', 'provider', 'roles', 'planner'})
         self.assertEqual(self.profile['planner'],
-                         {'mode': 'one-shot', 'provider': 'cursor', 'model': 'composer-2.5', 'timeout': '10m'})
+                         {'mode': 'one-shot', 'provider': 'claude', 'model': 'claude-haiku-5-5', 'timeout': '10m'})
 
     def test_rejects_another_planner(self):
-        """The only planner is the host's Composer runner; the profile records that one."""
-        self.profile['planner'].update(provider='claude', model='claude-haiku-5-5')
-        self.refused('profile/config mismatch: planner')
+        for change in (dict(provider='cursor'), dict(model='composer-2.5')):
+            with self.subTest(change=change):
+                self.reset()
+                self.profile['planner'].update(change)
+                self.refused('profile/config mismatch: planner')
 
     def test_rejects_an_effort_the_environment_does_not_pin(self):
         for value in (None, 'max', 'medium', 'LOW', ''):

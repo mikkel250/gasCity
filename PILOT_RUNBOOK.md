@@ -98,6 +98,8 @@ Who decides what during a batch:
 
 ### Plan a batch
 
+For Haiku, use the [stockroom command](#from-a-stockroom-spec-to-an-open-pr) below. The following example is for Cursor.
+
 The [planner runner](infra/planner/README.md#planner-runner) makes one call on the included Cursor allowance to the model named by the image's active profile (`composer-2.5`, `auto` on the [Auto image](#auto-batch-image), or `gpt-6-luna-medium` on the [Luna image](#luna-batch-image)), in a disposable read-only container that gets only an export of the base commit, the spec, the plan schema and the CLI login file. It has made live calls on Auto, and on Luna on December 29, 2026: twice the Luna CLI exited 1 with `Checkpoint persistence failed`, a fault that comes and goes, and in the one call that finished, preflight refused both answers. Take a quota snapshot before and after it.
 
 The image and the login volume come from the same running Compose `city` container, which must run a [batch image](#batch-image-build-install-and-roll-back): the pinned Option C image has no active profile, so the runner refuses it (`invalid_profile`). The block stops, with no model call, if there isn't exactly one container or one volume at `/home/factory`.
@@ -182,7 +184,7 @@ Never start one factory's image on another's volumes. Before you start, check th
 
 ### Haiku batch image (H4, offline only)
 
-**Built and rehearsed offline with a fake Claude CLI; not installed, never logged in, no model called.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs both worker roles on `claude-haiku-5-5` through Claude Code at effort `low`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
+**The updated planner needs a newly built and qualified image.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs `claude-haiku-5-5` through Claude Code. Both worker roles use `low` effort; the planner and reviewer use `high`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
 
 Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts four profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
@@ -207,10 +209,10 @@ The Haiku image is the same pinned Option C image plus three layers. The first h
 
 - **Install** it only as a new factory on fresh volumes, as for the Composer batch image, and compare the validator's `profile_sha256` with `shasum -a 256 profiles/haiku-pilot-v1.json`. A city that a Composer image created is not migrated: the validator refuses it because its provider and agents differ from the profile.
 - **Login:** start it only as described under [Install and qualify a Haiku factory](#install-and-qualify-a-haiku-factory). A plain `docker compose up` gives it no login.
-- **Plans:** this profile's planner is Composer, and the profile records that. A Haiku batch needs a plan that was [accepted earlier](#plan-a-batch). If Cursor is out of quota and no accepted plan exists, there is nothing to dispatch on Haiku.
+- **Plans:** rebuild the batch image for the Haiku planner. Earlier Haiku images name Composer and cannot run this workflow. After qualification, set `IMAGE` in [`infra/operator/haiku.py`](infra/operator/haiku.py) to the printed batch image ID, not `CLAUDE_IMAGE`.
 - **Manual probe:** the `cursor-smoke` agent stays in the city, but its guard refuses to start Cursor while the active profile names Claude (`profile launches claude through another command`).
 - **Records:** `prepare` and `launch` record `haiku-pilot-v1`, its hash, `claude` and `claude-haiku-5-5` as they do for Composer, and `config_sha256` also covers `claude-guard`.
-- **Quota:** a Haiku quota error pauses dispatch like any provider error; nothing switches profiles. Pause Haiku dispatch at 75% of the Claude week.
+- **Quota:** a Haiku quota error pauses dispatch like any provider error; nothing switches profiles. Pause Haiku dispatch at 85% of the Claude week.
 
 The denied tools are the ones that started a subagent on another model in the pinned CLI, tested offline against a stub. `claude-guard` refuses a launch that does not start with the profile's `args`, or that carries another tool option (exit 75, no attempt spent). They do not make other models impossible: a worker can still run the `claude` binary itself through Bash.
 
@@ -218,7 +220,7 @@ With no network and a fake token, the real pinned CLI, started by Gas City, got 
 
 #### Install and qualify a Haiku factory
 
-Not done yet: everything here has run only offline with a fake token. Don't run a live Haiku batch before the live `help` pilot in step 5 has passed.
+Don't run a live Haiku batch before the live `help` pilot in step 5 has passed.
 
 1. **Owner, once:** store the token in Keychain ([subscription login](#claude-code-image-and-subscription-login)).
 2. Build the image and run its checks (above), plus the login rehearsal, which uses a fake token and no network. Keep the image ID.
@@ -229,7 +231,7 @@ Not done yet: everything here has run only offline with a fake token. Don't run 
        --python-dependencies /tmp/lane-b-deps --profile haiku-pilot-v1 installed-login
    ```
 
-3. Check that Claude is under 75% of its week (`claude -p '/usage'`). Then start the factory under a project name that has no containers or volumes:
+3. Check that Claude is under 85% of its week (`claude -p '/usage'`). Then start the factory under a project name that has no containers or volumes:
 
    ```sh
    NEW_PROJECT=gascity-factory-haiku-v1
@@ -384,7 +386,7 @@ Each worker gets a new context pack just before it starts, after its clean tree 
 
 ### From a stockroom spec to an open PR
 
-Run on the host with the [planner dependencies](infra/planner/requirements.txt), the qualified Auto image and login, and no other factory running. Use a trusted local stockroom repository and the full SHA of the real `main` commit, **not** the batch's parentless seed. The default `--target` is `mikkel250/gascity-stockroom-pilot`.
+Run on the host with the [planner dependencies](infra/planner/requirements.txt), a qualified image and login (Auto by default), and no other factory running. Use a trusted local stockroom repository and the full SHA of the real `main` commit, **not** the batch's parentless seed. The default `--target` is `mikkel250/gascity-stockroom-pilot`.
 
 ```sh
 factory=infra/operator/factory-run
@@ -393,9 +395,11 @@ factory=infra/operator/factory-run
 "$factory" new --candidate "$dir" --repo "$repo" --base "$base"
 ```
 
+For a new run on the Claude subscription, add `--profile haiku-pilot-v1` to `new`. [Build and qualify the image](#haiku-batch-image-h4-offline-only) first. Leave `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and `DOCKER_HOST` unset. The command uses the `gascity-factory-claude` Keychain item for planning, workers, review, fix planning and recheck. Before each of these steps a short Haiku call checks that paid overage is disabled and weekly use is below 85%. At 85% or more the run pauses without spending a try. Resume when usage falls below 85%. Paid overage ends the run. `resume` keeps the recorded profile; older runs without one use `auto-pilot-v1`.
+
 Add `--publish` to either `new` command to open a PR after a clean review or one verified fix. Without it, the publisher checks locally and stops at **ready to publish**. Run `infra/operator/factory-run resume ID --publish` to open that PR. The [publisher setup](infra/publisher/README.md#stockroom-publisher) must be complete first. Nothing merges the PR or runs a held-out oracle.
 
-Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists each try and its evidence directory. After an interruption or `no_result` (provider, Docker or incomplete evidence), resolve the fault and run `infra/operator/factory-run resume ID`. It keeps the publication choice, contains the interrupted try and allows one new try. A restarted factory needs a new launch in a fresh project. Two missing results need a person. A pass or a real refusal is never retried.
+Keep the printed ID. `~/.local/state/gascity/factory-runs/ID/run.json` lists each try and its evidence directory. After an interruption or `no_result` (provider, Docker or incomplete evidence), resolve the fault and run `infra/operator/factory-run resume ID`. It keeps the publication choice, contains the interrupted try and allows one new try. A restarted factory needs a new launch in a fresh project. Two missing results need a person. A pass or a real refusal is never retried. After collection or a final stop, the command removes the project’s container and network but keeps both volumes.
 
 | Stop | What to check before a new run |
 |---|---|
@@ -647,7 +651,7 @@ This procedure is for the **GC provider command** layout, not a global `cursor-a
 
 Each run makes one pass and exits. It reaches the factory only through `cursor-guard status`, `cursor-guard clear`, `gc resume --json` and `gc reload --json`, by `docker compose exec` in the Compose project of the worktree it runs from. While the guard reports no stop it runs `status` and nothing else. When a hold first appears it reads the provider's quota once: `cursor-agent usage --json` for `--provider cursor`, or one small Haiku call for `--provider claude`. It reads quota only while the operator's same-account record (below) is in place. It clears the hold and resumes the city only if the hold was first seen within 15 minutes of the stop, that reading showed an exhausted window, the provider's reset time plus one minute has passed, a second reading from the same provider shows quota available, and the task has had fewer than two automatic resumes. It never changes the profile or model. After a successful resume it runs `gc reload` once, because ready work can otherwise stay unclaimed for up to about six minutes ([evidence](docs/evidence/2026-12-27-guard-refusal-recovery.md)). If that reload fails, the script logs it and repeats nothing: the resume stands and work starts late. Run `gc reload --json` in `/factory/city` to end the wait early.
 
-Everything else stays held and goes to the owner, once per incident: a stop the quota data does not confirm, including a time overrun; missing or unreadable quota data, including any quota window whose reset time is already past; a first look at a stop that ended before its verdict was saved; a missing, invalid or changed same-account record; a hold of any other class; an abandoned `inflight` reservation; more than one marker or incomplete evidence; unproven containment; a hold first seen more than 15 minutes after the stop, for example one the Mac slept through; a reset more than six hours away; a resume that was interrupted or failed; a task at its cap; a hold that is back after the script finished with it, as after a snapshot restore; and, on Claude, weekly usage at 75% or more. Recover those by hand as above. A handover is final: the script does not resume that hold later, even after the reset. A failed or interrupted resume still counts toward the cap and is not retried. One case waits instead: a hold the guard recorded less than a minute ago with `reaped_all: false` is left to the next pass, because the guard may still be stopping its workers.
+Everything else stays held and goes to the owner, once per incident: a stop the quota data does not confirm, including a time overrun; missing or unreadable quota data, including any quota window whose reset time is already past; a first look at a stop that ended before its verdict was saved; a missing, invalid or changed same-account record; a hold of any other class; an abandoned `inflight` reservation; more than one marker or incomplete evidence; unproven containment; a hold first seen more than 15 minutes after the stop, for example one the Mac slept through; a reset more than six hours away; a resume that was interrupted or failed; a task at its cap; a hold that is back after the script finished with it, as after a snapshot restore; and, on Claude, weekly usage at 85% or more. Recover those by hand as above. A handover is final: the script does not resume that hold later, even after the reset. A failed or interrupted resume still counts toward the cap and is not retried. One case waits instead: a hold the guard recorded less than a minute ago with `reaped_all: false` is left to the next pass, because the guard may still be stopping its workers.
 
 If `cursor-guard status` gives no usable answer, the script clears and resumes nothing and exits 1. It still delivers notices it had saved, hands an interrupted resume to the owner, and after 15 minutes without an answer tells the owner once. Stopping the container on purpose produces that notice too.
 

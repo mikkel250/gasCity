@@ -23,6 +23,7 @@ import uuid
 
 if not __package__:  # run as a script, possibly with -I
     sys.path.append(str(Path(__file__).resolve().parents[2]))
+from infra.planner import runner  # noqa: E402
 from infra.reviewer import calls  # noqa: E402
 from infra.reviewer.calls import Failed  # noqa: E402
 from infra.reviewer import findings as review_findings  # noqa: E402
@@ -41,14 +42,7 @@ LAUNCH = 'exec "$0" --print --mode ask --model "$1" --output-format stream-json 
 IMAGE = re.compile(r'(?:[a-z0-9][a-z0-9._/:-]*@)?sha256:[0-9a-f]{64}')
 VOLUME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]*')
 MODEL = re.compile(r'[a-z0-9][a-z0-9.-]*')
-# Wording is unverified against a live quota stop, so the match is broad. A
-# match only ever stops work; it never turns a failure into a result.
-# The gaps are bounded so that one long line cannot stall the search.
-PROVIDER_ERROR = re.compile(
-    r'usage limit|quota|rate.?limit|too many requests|\b429\b|billing|payment'
-    r'|authentication (?:failed|required)|not logged in|please (?:log in|sign in)|invalid api key|unauthorized'
-    r'|model\b[^\n]{0,200}\b(?:unavailable|not available|not found|unknown|invalid|unsupported)'
-    r'|(?:unavailable|unknown|invalid|unsupported)\b[^\n]{0,200}\bmodel', re.I)
+PROVIDER_ERROR = runner.PROVIDER_ERROR
 TOOL_EVENTS = ('tool_call', 'tool_use', 'tool_result')
 # Stream events that can quote the packet, so their words say nothing about the provider.
 CONTENT_EVENTS = ('user', 'assistant', 'thinking', *TOOL_EVENTS)
@@ -74,10 +68,10 @@ def mount(*fields):
     return text.getvalue()
 
 
-def isolation(name):
+def isolation(name, *, create=False):
     """Options shared by every reviewer container: nothing from the factory is visible or writable."""
     return [
-        'docker', 'run', '--rm', '--name', name, '--pull', 'never',
+        'docker', *(['create'] if create else ['run', '--rm']), '--name', name, '--pull', 'never',
         '--label', f'org.gascity.review.pid={os.getpid()}',
         '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
         '--user', FACTORY_USER, '--pids-limit', '512', '--memory', '2g', '--memory-swap', '2g', '--cpus', '2',
@@ -92,9 +86,13 @@ def isolation(name):
 
 
 def review_command(name, args, prompt_file):
+    prompt = mount('type=bind', f'src={prompt_file}', 'dst=/packet/prompt.txt', 'readonly')
+    if args.model == runner.HAIKU_MODEL:
+        return [*isolation(name, create=True), '--mount', prompt, '--entrypoint', '/bin/sh',
+                *runner.CLAUDE_EFFORT, '--env', runner.CLAUDE_LOGIN, args.image, '-c', 'exec "$@" "$(cat /packet/prompt.txt)"', '_',
+                runner.CLAUDE, *runner.cli_arguments(args.model)]
     return [
-        *isolation(name),
-        '--mount', mount('type=bind', f'src={prompt_file}', 'dst=/packet/prompt.txt', 'readonly'),
+        *isolation(name), '--mount', prompt,
         '--mount', mount('type=volume', f'source={args.login_volume}', f'volume-subpath={LOGIN_SUBPATH}',
                          f'target=/home/factory/{LOGIN_SUBPATH}', 'readonly', 'volume-nocopy'),
         '--entrypoint', '/bin/sh', args.image, '-c', LAUNCH, CLI, args.model,
@@ -102,7 +100,8 @@ def review_command(name, args, prompt_file):
 
 
 def version_command(name, args):
-    return [*isolation(name), '--network', 'none', '--entrypoint', CLI, args.image, '--version']
+    cli = runner.CLAUDE if args.model == runner.HAIKU_MODEL else CLI
+    return [*isolation(name), '--network', 'none', '--entrypoint', cli, args.image, '--version']
 
 
 def limit_output():
@@ -192,7 +191,7 @@ def event_complaint(event, result):
         return ''
     # Counts, timings and IDs can read as 429. The final answer is judged on its own.
     return json.dumps({key: value for key, value in event.items()
-                       if key != 'usage' and not key.endswith(('_id', '_ms'))
+                       if key not in ('usage', 'modelUsage') and not key.endswith(('_id', '_ms'))
                        and not (event is result and key == 'result')}, ensure_ascii=False)
 
 
@@ -257,7 +256,7 @@ def last_message(events):
     return None
 
 
-def check_provider(data, errors, status, answer_like, entry, count_tokens, *, record_tools=False):
+def check_provider(data, errors, status, answer_like, entry, count_tokens, *, record_tools=False, claude=False):
     """A provider stop takes precedence even over a timeout or nonzero exit."""
     events, other, ambiguous = read_stream(data)
     if record_tools:
@@ -276,7 +275,9 @@ def check_provider(data, errors, status, answer_like, entry, count_tokens, *, re
     text = result.get('result')
     failed = status != 0 or result.get('is_error') not in (None, False)
     complaints = [errors.decode('utf-8', 'replace'), *other]
-    complaints.extend(event_complaint(event, result) for event in events)
+    # Normal Claude quota telemetry contains the words "rate_limit" even on a successful call.
+    complaints.extend(event_complaint(event, result) for event in events
+                      if not (claude and event.get('type') == 'rate_limit_event'))
     answer = last_message(events)
     if isinstance(text, str) and (failed or not (answer and text.endswith(answer) and answer_like(answer))):
         complaints.append(text)
@@ -289,12 +290,37 @@ def check_provider(data, errors, status, answer_like, entry, count_tokens, *, re
     return events, result, failed
 
 
+def claude_answer(data, errors, status, answer_like, entry, *, tools=()):
+    check_provider(data, errors, status, answer_like, entry, runner.token_counts, record_tools=True, claude=True)
+    if entry['tool_calls'] and not tools:
+        raise Failed('tool_used')
+    if status is None:
+        raise Failed('timeout')
+    stream = runner.read_claude_stream(data, tools)
+    entry['reported_model'] = next(iter(stream['models']), None)
+    try:
+        return runner.judge_claude(stream, status)
+    except runner.Refused as exc:
+        raise Failed(exc.reason, stop=exc.reason != 'tool_used') from None
+
+
 def attempt(args, prompt_file, output, number, record, previous):
     def launch(name, stream, errors):
+        command = review_command(name, args, prompt_file)
+        if args.model == runner.HAIKU_MODEL:
+            try:
+                return runner.run_container(command, name, stream, errors, args.timeout, limits=(STREAM_LIMIT_BYTES,) * 2)
+            except runner.Refused as exc:
+                if exc.reason == 'timeout':
+                    # Claude discards partial streams. Record a completed timeout like Cursor for replay.
+                    stream.touch()
+                    errors.touch()
+                    return None
+                raise Failed(exc.reason, stop=True, detail=exc.detail) from None
         with stream.open('xb') as stdout, errors.open('xb') as stderr:
-            return run_container(review_command(name, args, prompt_file), name, stdout, stderr, args.timeout)
+            return run_container(command, name, stdout, stderr, args.timeout)
 
-    def judge(data, errors, status, entry):
+    def cursor_answer(data, errors, status, entry):
         events, result, failed = check_provider(data, errors, status, is_review_text, entry, token_counts,
                                                record_tools=True)
         inits = [event for event in events if event.get('type') == 'system' and event.get('subtype') == 'init']
@@ -321,6 +347,13 @@ def attempt(args, prompt_file, output, number, record, previous):
                 or not isinstance(result.get('result'), str) or not result['result'].endswith(text)
                 or events[-1] is not result):
             raise Failed('cli_error')
+        return text
+
+    def judge(data, errors, status, entry):
+        if args.model == runner.HAIKU_MODEL:
+            text = claude_answer(data, errors, status, is_review_text, entry)
+        else:
+            text = cursor_answer(data, errors, status, entry)
         output_json = review_findings.parse(text)
         if output_json['status'] == 'reviewed':
             review_findings.check_coverage(output_json, record['requirements'])
@@ -399,7 +432,7 @@ def parse_arguments(argv):
     parser = Arguments(description=__doc__, allow_abbrev=False,
                        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--image', required=True, help='pinned factory image: sha256:<id> or name@sha256:<digest>')
-    parser.add_argument('--login-volume', required=True, help='Docker volume that holds the CLI login file')
+    parser.add_argument('--login-volume', help='Docker volume with the Cursor login; omit for Claude')
     parser.add_argument('--model', required=True, help='model slug or auto')
     parser.add_argument('--reported-model', required=True,
                         help='expected model name (auto accepts any single nonblank name)')
@@ -412,7 +445,10 @@ def parse_arguments(argv):
     args = parser.parse_args(argv)
     if not IMAGE.fullmatch(args.image):
         parser.error('the image must be pinned by ID or digest')
-    if not VOLUME.fullmatch(args.login_volume):
+    if args.model == runner.HAIKU_MODEL:
+        if args.login_volume is not None or args.reported_model != args.model:
+            parser.error('Haiku uses the Claude subscription and must report the requested model')
+    elif not args.login_volume or not VOLUME.fullmatch(args.login_volume):
         parser.error('invalid login volume name')
     if not MODEL.fullmatch(args.model) or args.model.endswith('-fast'):
         parser.error('invalid model slug, or a fast variant')
