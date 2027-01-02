@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from unittest import mock
 import uuid
@@ -222,6 +223,22 @@ def codex_stream(case='ok', text='OK', change=None):
 class CodexCallTests(unittest.TestCase):
     def judge(self, data, status=0):
         return runner.judge_call(runner.read_codex_stream(data), status, runner.CODEX_MODEL)
+
+    def test_worker_and_planner_share_the_luna_slug_and_restrictions(self):
+        profile = json.loads(profile_text('codex-pilot-v1'))
+        template = ROOT / 'infra/pilot-profile/v2/codex'
+        provider = tomllib.loads((template / 'city.toml').read_text())['providers']['codex']
+        self.assertEqual(provider['option_defaults'], {'model': runner.CODEX_MODEL, 'effort': 'medium'})
+        self.assertEqual(profile['planner']['model'], runner.CODEX_MODEL)
+        for name, role in profile['roles'].items():
+            agent = tomllib.loads((template / f'agents/{name}/agent.toml').read_text())
+            self.assertEqual((role['model'], agent['option_defaults']['model']), (runner.CODEX_MODEL,) * 2)
+        args = runner.cli_arguments(runner.CODEX_MODEL)
+        for arg in provider['args'][provider['args'].index('--strict-config'):]:
+            self.assertIn(arg.replace('/model.json', '/planner.json'), args)
+        self.assertEqual(runner.provider(runner.LUNA_MODEL), 'cursor')
+        self.assertEqual(runner.provider(runner.CODEX_MODEL), 'codex')
+        self.assertEqual(runner.provider(runner.HAIKU_MODEL), 'claude')
 
     def test_pinned_cli_rollouts_and_events(self):
         self.assertEqual(self.judge(codex_stream()), 'OK')

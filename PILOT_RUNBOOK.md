@@ -182,11 +182,32 @@ The build needs the local tag `gascity-factory-option-c:composer-pilot-v1` to na
 
 Never start one factory's image on another's volumes. Before you start, check that the project and the image ID in `docker compose config` are a recorded pair. `pilot-run` refuses volumes with another layout, but not every wrong pair has one: `auto-v4` and `auto-v5` have the same layout.
 
+### Codex batch image (offline only)
+
+[`codex-pilot-v1`](profiles/codex-pilot-v1.json) requests GPT-6 Luna at Standard speed through Codex CLI 0.180.0. Workers request medium effort, the planner high. This is not the Cursor Luna profile. Do not dispatch it with a real login yet.
+
+The image pins the CLI and two Luna-only catalogs (including automatic titles), disables MCP servers in `/etc/codex/requirements.toml`, and seeds the two worker seats with Gas City’s hooks and their exact trust hashes. The tool-free planner gets the repository and instructions on stdin, at most 512 KiB. It checks the **requested** model in the session record and stops on a reroute in the headless event stream. Interactive worker records do not contain that reroute event. Neither record proves which model served a request.
+
+```sh
+CODEX_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-codex .)  # needs the network once
+IMAGE=$(bash infra/pilot-profile/v2/build-image.sh --codex "$CODEX_IMAGE" gascity-factory-batch:codex-pilot-v1)
+infra/tests/install-tools-codex.sh
+infra/tests/pilot-profile-v2-codex-image.sh "$CODEX_IMAGE"
+for check in wait config-hash green-recheck gc-limits evidence replay seed; do
+    "infra/tests/pilot-run-v2-$check.sh" "$IMAGE" || exit 1
+done
+infra/tests/start-city-v2.sh "$IMAGE"
+# Install the Lane B dependencies as in the batch image checks above.
+python3 infra/tests/catalog-batch/lane-b-batch --evidence /tmp/lane-b-evidence --image "$IMAGE" \
+    --python-dependencies /tmp/lane-b-deps --profile codex-pilot-v1 \
+    installed-full installed-single installed-planted installed-login
+```
+
 ### Haiku batch image (H4, offline only)
 
 **The updated planner needs a newly built and qualified image.** [`haiku-pilot-v1`](profiles/haiku-pilot-v1.json) runs `claude-haiku-5-5` through Claude Code. Both worker roles use `low` effort; the planner and reviewer use `high`. Everything else in it equals `composer-pilot-v2`: seats, attempts, time limits, formulas and gates. [Model runs and dispatch](AGENTS.md#model-runs-and-dispatch) in `AGENTS.md` says when to start a run on it, and the [switching rules](docs/plans/2026-12-25-haiku-contingency.md#switching-rules) apply too. Never pool its results with Composer results.
 
-Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts four profiles and nothing else: `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
+Nothing selects Haiku by default. `build-image.sh` without `--haiku` builds the Composer image as before, `compose.yaml` is unchanged, and an image holds one profile. The validator accepts five profiles and nothing else: [Codex](#codex-batch-image-offline-only) with `codex` and `gpt-6-luna`, `composer-pilot-v2` with `cursor` and `composer-2.5`, [`auto-pilot-v1`](#auto-batch-image) with `cursor` and `auto`, [`luna-pilot-v1`](#luna-batch-image) with `cursor` and `gpt-6-luna-medium`, and `haiku-pilot-v1` with `claude` and `claude-haiku-5-5`. It refuses another name, a mixed pair, another model, effort, permission mode or provider argument, and a city that resolves anything else. An agent on the worker provider may not name another model, arguments or environment of its own, and only Gas City's `control-dispatcher` may have its own `start_command`.
 
 ```sh
 CLAUDE_IMAGE=$(docker build --quiet -f infra/Dockerfile --target factory-claude .)   # needs the network once

@@ -2100,7 +2100,7 @@ exec "{shutil.which('docker')}" "${{args[@]}}"
         require(status == 0, f'launch failed: {err}')
         wait('a response to the real interactive CLI, past its first screens',
              lambda: self.x('sh', '-c', "grep -rl '\"last_agent_message\":\"OK\"' ~/.codex/sessions || :"), seconds=180)
-        self.x('sh', '-ec', 'test -f /tmp/received; test ! -f /tmp/rejected; test ! -w ~/.codex/auth.json')
+        self.x('sh', '-ec', 'test -f /tmp/received; test ! -f /tmp/rejected; test ! -f /tmp/mcp-started; test ! -w ~/.codex/auth.json')
         launches = self.lines('/tmp/lane-b/codex-launches.jsonl')
         require([row['role'] for row in launches] == ['pilot-test-author'], f'unexpected launches: {launches}')
 

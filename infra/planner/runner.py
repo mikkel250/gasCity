@@ -443,7 +443,7 @@ def run_container(command, name, stdout_path, stderr_path, timeout, *, limits=No
     child = earlier = None
     try:
         # Finish the create request before honoring a stop signal, so cleanup can see the container.
-        if CODEX in command:
+        if CODEX_EXEC in command or CODEX in command:
             with defer_interrupts():
                 docker(*command[1:])
             child = subprocess.Popen(['docker', 'start', '-a', name], stdin=subprocess.DEVNULL,
@@ -871,10 +871,11 @@ def run(args, record):
         for name, data in (('spec.md', spec), ('plan-schema.json', PLAN_SCHEMA.read_bytes())):
             (staging / name).write_bytes(data)
             (staging / name).chmod(0o644)
+        declarations = go_declarations(checkout, paths)
         record['profile'], model = planner_profile(args.image, args.output)
         record['requested_model'] = model
         inline = provider(model) == 'codex'
-        prompt = render_prompt(spec_text, args.base_commit, paths, go_declarations(checkout, paths), catalog,
+        prompt = render_prompt(spec_text, args.base_commit, paths, declarations, catalog,
                                minimum, maximum, args.run_mode, inline=inline)
         if inline:
             prompt = with_code(prompt, checkout, paths)

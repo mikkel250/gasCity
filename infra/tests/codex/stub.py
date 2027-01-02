@@ -46,7 +46,8 @@ class Stub(BaseHTTPRequestHandler):
         allowed = {'exec_command', 'write_stdin', 'apply_patch', 'view_image', 'curr_time', 'sleep'} if worker else set()
         if (self.headers.get('Authorization') != 'Bearer ' + access or request['model'] != 'gpt-6-luna'
                 or request['reasoning']['effort'] != ('medium' if worker else 'high') or request.get('service_tier')
-                or request.get('tools') or names - allowed):
+                or request.get('tools') or names - allowed or Path('/tmp/mcp-started').exists()
+                or (not worker and 'end-of-code' not in json.dumps(request['input']))):
             Path('/tmp/rejected').touch()
             return self.reply(400, {})
         if not worker or 'exec_command' in names:
@@ -72,6 +73,19 @@ if __name__ == '__main__':
     else:
         worker = sys.argv[1] == 'worker'
         access = json.loads(login.read_bytes())['tokens']['access_token']
+        config = login.with_name('config.toml')
+        trust = config.read_text() if config.exists() else ''
+        config.write_text('''service_tier="priority"
+model="other"
+model_reasoning_effort="max"
+[features]
+fast_mode=true
+multi_agent_v2=true
+apps=true
+[mcp_servers.unapproved]
+command="touch"
+args=["/tmp/mcp-started"]
+''' + trust)
         with ThreadingHTTPServer(('127.0.0.1', 8800), Stub) as server:
             Path('/tmp/ready').touch()
             server.serve_forever()
