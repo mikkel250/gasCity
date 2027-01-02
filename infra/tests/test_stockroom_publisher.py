@@ -261,3 +261,137 @@ class StockroomTests(catalog.Fixture):
         self.assertEqual(self.publish()['reason'], 'ruleset_unverified')
         self.assertEqual(self.fork_refs(), f'{self.base} refs/heads/main')
         self.assertFalse(self.posts)
+
+    def open_pr(self):
+        self.candidate()
+        self.receipt = self.publish()
+        self.assertEqual(self.receipt['state'], 'open_pr')
+        self.head = self.receipt['candidate']
+        self.tree = self.receipt['tree']
+        self.merged = self.git('--git-dir', self.fork, 'commit-tree', self.tree, '-p', self.base, '-p', self.head,
+                               '-m', 'Merge PR 42')
+        self.commit_data = dict(sha=self.merged, tree=dict(sha=self.tree), parents=[dict(sha=self.base), dict(sha=self.head)])
+        self.pull = self.github('test-token', f'/repos/{self.target.upstream}/pulls/42')
+        self.pull.update(draft=False, merge_commit_sha=None)
+        self.pull['base']['repo']['full_name'] = self.target.upstream
+        self.pull['head']['repo']['full_name'] = self.target.fork
+        self.owner = dict(login='mikkel250')
+        self.checks = dict(total_count=0, check_runs=[])
+        self.status = dict(total_count=0, state='pending', statuses=[], sha=self.head)
+        self.writes = []
+        self.token.side_effect = lambda actor=pub.ACTOR: {'mikkel250': 'owner', pub.ACTOR: 'test-token'}[actor]
+        self.api.side_effect = self.merge_api
+        self.lose_response = self.ignore_sync = False
+
+    def merge_api(self, token, path, body=None, *, method=None):
+        upstream, fork = f'/repos/{self.target.upstream}', f'/repos/{self.target.fork}'
+        pr = upstream + '/pulls/42'
+        if method:
+            self.writes.append(method)
+            if method == 'PUT':
+                self.assertEqual((token, path, body), ('owner', pr + '/merge', dict(sha=self.head, merge_method='merge')))
+                self.assertFalse(self.pull['merged'])
+                self.pull.update(state='closed', merged=True, merge_commit_sha=self.merged)
+                self.upstream = self.merged
+                if self.lose_response:
+                    raise pub.Refused('transport_error')
+                return dict(merged=True, sha=self.merged)
+            self.assertEqual((method, token, path, body), ('PATCH', 'test-token', fork + '/git/refs/heads/main',
+                                                          dict(sha=self.merged, force=False)))
+            if not self.ignore_sync:
+                self.git('--git-dir', self.fork, 'update-ref', 'refs/heads/main', self.merged, self.base)
+            return dict(ref='refs/heads/main', object=dict(type='commit', sha=self.merged))
+        self.assertIsNone(body)
+        if token == 'test-token':
+            return self.github(token, path)
+        self.assertEqual(token, 'owner')
+        if path == '/user':
+            return self.owner
+        if path == pr:
+            return self.pull
+        if path == upstream + '/git/commits/' + self.merged:
+            return self.commit_data
+        if path == upstream + f'/commits/{self.head}/check-runs?filter=all&per_page=100':
+            return self.checks
+        if path == upstream + f'/commits/{self.head}/status?per_page=100':
+            return self.status
+        return self.github('test-token', path)
+
+    def merge_refused(self, reason):
+        with self.assertRaises(pub.Refused) as refused:
+            stockroom.merge(self.target, self.receipt)
+        self.assertEqual(refused.exception.reason, reason)
+
+    def test_merge_and_fast_forward_with_separate_logins(self):
+        self.open_pr()
+        self.checks.update(total_count=1, check_runs=[dict(status='completed', conclusion='success', head_sha=self.head)])
+        self.status.update(total_count=1, state='success', statuses=[dict(state='success')])
+        self.assertEqual(stockroom.merge(self.target, self.receipt), self.merged)
+        stockroom.sync_fork(self.target, self.merged)
+        stockroom.sync_fork(self.target, self.merged)  # Lost the successful sync response.
+        self.assertEqual(self.writes, ['PUT', 'PATCH'])
+        self.assertEqual(self.git('--git-dir', self.fork, 'rev-parse', 'main'), self.merged)
+
+    def test_merge_requires_exact_published_pr(self):
+        self.open_pr()
+        head, base = self.pull['head'], self.pull['base']
+        for change in (dict(number=43), dict(draft=True), dict(state='closed'), dict(auto_merge={}),
+                       dict(base=dict(base, ref='other')), dict(base=dict(base, repo=dict(base['repo'], id=0))),
+                       dict(base=dict(base, repo=dict(base['repo'], full_name='mikkel250/gasCity'))),
+                       dict(head=dict(head, repo=dict(head['repo'], id=0))),
+                       dict(head=dict(head, repo=dict(head['repo'], full_name='other/fork'))),
+                       dict(head=dict(head, ref='other')), dict(head=dict(head, sha=self.base))):
+            with self.subTest(change=change), mock.patch.dict(self.pull, change):
+                self.merge_refused('pr_mismatch')
+        for change in (dict(reason='refused'), dict(state='checked'), dict(url='wrong'), dict(upstream='wrong'),
+                       dict(base=self.head), dict(fork='wrong'), dict(number=True)):
+            with self.subTest(change=change), mock.patch.dict(self.receipt, change):
+                self.merge_refused('pr_mismatch')
+        with mock.patch.dict(self.owner, login=pub.ACTOR):
+            self.merge_refused('wrong_actor')
+        self.upstream = '0' * 40
+        self.merge_refused('base_drift')
+        self.assertFalse(self.writes)
+
+    def test_merge_requires_complete_successful_checks_and_statuses(self):
+        self.open_pr()
+        for status, conclusion in (('queued', None), ('in_progress', 'success'), ('completed', 'failure'),
+                                   ('completed', 'neutral'), ('completed', 'skipped')):
+            check = dict(head_sha=self.head, status=status, conclusion=conclusion)
+            with self.subTest(check=check), mock.patch.dict(self.checks, total_count=1, check_runs=[check]):
+                self.merge_refused('checks_not_passed')
+        for state in ('failure', 'pending', 'error'):
+            with self.subTest(state=state), mock.patch.dict(self.status, total_count=1, state=state,
+                                                           statuses=[dict(state=state)]):
+                self.merge_refused('checks_not_passed')
+        for response in (self.checks, self.status):
+            with self.subTest(response=response), mock.patch.dict(response, total_count=101):
+                self.merge_refused('checks_not_passed')
+        self.assertFalse(self.writes)
+
+    def test_merge_lost_response_requires_verified_commit_on_main(self):
+        self.open_pr()
+        self.lose_response = True
+        self.merge_refused('transport_error')
+        self.assertEqual(stockroom.merge(self.target, self.receipt), self.merged)
+        for change in (dict(sha=self.base), dict(tree=dict(sha=self.head)), dict(parents=[dict(sha=self.base)]),
+                       dict(parents=[dict(sha=self.tree), dict(sha=self.head)]),
+                       dict(parents=[dict(sha=self.base), dict(sha=self.tree)])):
+            with self.subTest(change=change), mock.patch.dict(self.commit_data, change):
+                self.merge_refused('merge_mismatch')
+        with mock.patch.dict(self.pull['head'], sha=self.base):
+            self.merge_refused('pr_mismatch')
+        self.upstream = self.base
+        self.merge_refused('base_drift')
+        self.assertEqual(self.writes, ['PUT'])
+
+    def test_merge_verifies_result_before_sync_and_reads_back_fork(self):
+        self.open_pr()
+        with mock.patch.dict(self.commit_data, tree=dict(sha=self.base)):
+            self.merge_refused('merge_mismatch')
+        self.ignore_sync = True
+        with self.assertRaises(pub.Refused):
+            stockroom.sync_fork(self.target, self.merged)
+        self.ignore_sync = False
+        stockroom.sync_fork(self.target, self.merged)
+        self.assertEqual(self.writes, ['PUT', 'PATCH', 'PATCH'])
